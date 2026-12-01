@@ -58,7 +58,7 @@ If your controller exposes **Boolean State Configuration**, change **Current Sen
 
 A single press cycles **Big Clock → Small Clock → Weather → Moon → Sendspin Stars → Sendspin Circles → Off**. Press again from off to return to Big Clock. The button also reports single, double and three-second long presses through a separate Matter Generic Switch endpoint for automations.
 
-Weather uses wttr.in to infer the city from the lamp’s public IP. It keeps the last reading for up to two hours, including across reboots once the clock is set, and refreshes it when you select Weather. If it picks a nearby town or your VPN’s exit city, set `WEATHER_LOCATION` in [include/config.h](include/config.h) and rebuild. The default display time zone is China Standard Time. Change `TIMEZONE` in the same file if you’re elsewhere. The clock tries Matter TimeSync first and falls back to SNTP if the controller doesn’t supply time.
+Weather uses wttr.in to infer the city from the lamp’s public IP. It keeps the last reading for up to two hours, including across reboots once the clock is set, and refreshes it whenever you select Weather or Sendspin playback stops. If it picks a nearby town or your VPN’s exit city, set `WEATHER_LOCATION` in [include/config.h](include/config.h) and rebuild. The default display time zone is China Standard Time. Change `TIMEZONE` in the same file if you’re elsewhere. The clock tries Matter TimeSync first and falls back to SNTP if the controller doesn’t supply time.
 
 ## Build it yourself
 

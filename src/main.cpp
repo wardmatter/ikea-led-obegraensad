@@ -262,6 +262,7 @@ void loop() {
     next.mode = Mode::SendspinStars;
     applyLocalState(next);
   }
+  const bool playbackStopped = wasPlaying && !playing;
   wasPlaying = playing;
   const bool starsActive = state.on && (state.mode == Mode::SendspinStars || state.mode == Mode::SendspinCircles) && !pairing.load();
   static bool wasStarsActive = false;
@@ -337,19 +338,30 @@ void loop() {
                   local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min);
   }
   static bool wasWeatherSelected = false;
+  static bool weatherRefreshPending = false;
   static uint32_t weatherAttempt = 0;
-  const bool weatherSelected = state.on && state.mode == Mode::Weather &&
-      timeReady && !pairing.load();
+  const bool weatherSelected = state.on && state.mode == Mode::Weather;
+  if (weatherSelected && !wasWeatherSelected) {
+    weatherRefreshPending = true;
+    Serial.println("Weather refresh requested: entered Weather mode");
+  }
+  if (playbackStopped) {
+    weatherRefreshPending = true;
+    Serial.println("Weather refresh requested: Sendspin playback stopped");
+  }
+  wasWeatherSelected = weatherSelected;
+
   const auto lastWeather = weatherReading();
   const bool refreshDue = !lastWeather.valid ||
       int32_t(lastWeather.updated - weatherAttempt) < 0 ||
       uint32_t(now - lastWeather.updated) >= WEATHER_INTERVAL_MS;
-  if (weatherSelected && (!wasWeatherSelected ||
-      (refreshDue && !weatherBusy() && uint32_t(now - weatherAttempt) >= 15000))) {
-    weatherRequest();
+  if (timeReady && !pairing.load() && !weatherBusy() &&
+      (weatherRefreshPending ||
+       (weatherSelected && refreshDue && uint32_t(now - weatherAttempt) >= 15000))) {
+    weatherRefreshPending = false;
     weatherAttempt = now;
+    weatherRequest();
   }
-  wasWeatherSelected = weatherSelected;
   static uint32_t rendered = 0;
   const uint32_t frameInterval = state.mode == Mode::SendspinCircles ? 25 : 50;
   if (uint32_t(now - rendered) >= frameInterval) {
