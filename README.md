@@ -18,7 +18,7 @@ This is a DIY demo with development Matter credentials. Controller support for M
 
 Disconnect power and detach the original controller before connecting the XIAO to the panel. Keep the original 5 V supply for the lamp and share ground with the XIAO. The XIAO’s GPIO pins use 3.3 V logic. Keep the panel’s 5 V supply wire separate from the GPIO pins. See the [original lamp modification guide](https://github.com/ph1p/ikea-led-obegraensad#the-panels) and official [C6 pin map](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/#pin-map) and [C5 pin map](https://wiki.seeedstudio.com/xiao_esp32c5_getting_started/#pin-map).
 
-Use the labels printed on the XIAO. The latch moves from **D3 on the C6** to **D4 on the C5** to avoid the C5’s GPIO7 boot strap.
+Moving from a C6 to a C5? **Move only the panel latch from D3 to D4.** Leave the other wires on the same labeled headers. The C5 firmware drives the latch on D4 to avoid using D3, which is a boot-strapping pin on that board.
 
 | Lamp or button connection | XIAO ESP32-C6 | XIAO ESP32-C5 |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ Once the C5 is paired and on Wi-Fi, open a USB serial monitor at 115200 baud for
 2. Choose **Check for update**. The lamp checks the C5 firmware published by this repository’s latest successful GitHub build.
 3. If it finds a different build, choose **Install update**. The lamp downloads it over HTTPS, verifies it, and restarts into the other app slot. Pairings and settings are stored separately. Sendspin pauses during the check and install.
 
-The browser panel is for your local network. Keep it off the public internet. The first install needs USB, and subsequent updates use Wi-Fi. The C5 uses its 8 MB flash for two app slots and its separate 8 MB PSRAM for working memory. The C6 still uses USB updates.
+The browser panel is for your local network. Keep it off the public internet. The first install needs USB, and subsequent updates use Wi-Fi. The C5 uses its 8 MB flash for two app slots and its separate 8 MB PSRAM for working memory. The C6 still uses USB updates. The C5 firmware occupies about **2.69 MiB of each 3.875 MiB OTA slot**. A live Circles test with Matter and Wi-Fi running left about **25 KiB of internal RAM** free. Sendspin buffers and HTTPS allocations use PSRAM to leave room in internal RAM.
 
 ## 4. Play music with Sendspin
 
@@ -64,7 +64,7 @@ The browser panel is for your local network. Keep it off the public internet. Th
 2. Enter the separate six-digit Sendspin code shown on the lamp, in the form `123-456`.
 3. Start music on your speaker. Open its **Group members** and add **OBEGRANSAD Stars** under **Screens**.
 
-New playback wakes the lamp in **Sendspin Stars**. Switch to **Sendspin Circles** for expanding ripples. The Sendspin connection stays available when you change display modes. After 10 minutes without visualizer data, either visualizer returns to Small Clock.
+New playback wakes the lamp in **Sendspin Stars**. Switch to **Sendspin Circles** for expanding ripples. Sendspin stays available when you change display modes. If you open a Matter sharing window to add a second controller, Sendspin temporarily goes offline and returns when that window closes. Opening the window keeps the saved Sendspin pairing. After 10 minutes without visualizer data, either visualizer returns to Small Clock.
 
 If your controller exposes **Boolean State Configuration**, change **Current Sensitivity Level** to tune the visuals while music plays. The range is **0–9**, with **4** as the default and **9** the most sensitive. If the controls aren’t shown in your app, a Matter client with cluster access can write `CurrentSensitivityLevel` on the display endpoint (cluster `0x0080`).
 
@@ -72,7 +72,7 @@ If your controller exposes **Boolean State Configuration**, change **Current Sen
 
 A single press cycles **Big Clock → Small Clock → Weather → Moon → Sendspin Stars → Sendspin Circles → Off**. Press again from off to return to Big Clock. The button also reports single, double and three-second long presses through a separate Matter Generic Switch endpoint for automations.
 
-Weather uses wttr.in to infer the city from the lamp’s public IP. It keeps the last reading for up to two hours, including across reboots once the clock is set, and refreshes it whenever you select Weather or Sendspin playback stops. If it picks a nearby town or your VPN’s exit city, set `WEATHER_LOCATION` in [include/config.h](include/config.h) and rebuild. The default display time zone is China Standard Time. Change `TIMEZONE` in the same file if you’re elsewhere. The clock tries Matter TimeSync first and falls back to SNTP if the controller doesn’t supply time.
+Weather uses wttr.in to infer the city from the lamp’s public IP. It keeps the last reading for up to two hours, including across reboots once the clock is set, and fetches again when you select Weather or Sendspin playback stops. While Weather is selected, it refreshes every 30 minutes and retries failed requests after 15 seconds. If it picks a nearby town or your VPN’s exit city, set `WEATHER_LOCATION` in [include/config.h](include/config.h) and rebuild. The default display time zone is China Standard Time. Change `TIMEZONE` in the same file if you’re elsewhere. The clock tries Matter TimeSync first and falls back to SNTP if the controller doesn’t supply time.
 
 ## Build it yourself
 
