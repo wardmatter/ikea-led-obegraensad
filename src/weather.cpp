@@ -85,11 +85,20 @@ static void worker(void *) {
       restored = true;
     }
     if (!weatherNetworkReady()) continue;
-    // Leave headroom for the resident Sendspin client and incoming connections.
-    if (ESP.getFreeHeap() < 40000 ||
-        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 18000) {
-      Serial.printf("Weather deferred: free_heap=%u largest_block=%u\n", ESP.getFreeHeap(),
-                    unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+    // Report actual SRAM contiguity even on boards with a large PSRAM pool.
+    constexpr auto internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const size_t largestInternal = heap_caps_get_largest_free_block(internal);
+#if CONFIG_IDF_TARGET_ESP32C5
+    const bool externalTls = psramFound() &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) >= 40000;
+#else
+    constexpr bool externalTls = false;
+#endif
+    const size_t freeInternal = heap_caps_get_free_size(internal);
+    if (freeInternal < (externalTls ? 24000 : 40000) ||
+        largestInternal < (externalTls ? 4096 : 18000)) {
+      Serial.printf("Weather deferred: free_internal=%u largest_internal=%u\n",
+                    unsigned(freeInternal), unsigned(largestInternal));
       continue;
     }
     NetworkClientSecure client;
@@ -114,7 +123,7 @@ static void worker(void *) {
         const int tlsError = client.lastError(message, sizeof(message));
         Serial.printf("Weather transport: TLS=%d (%s), free_heap=%u largest_block=%u\n",
                       tlsError, message, ESP.getFreeHeap(),
-                      unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+                      unsigned(heap_caps_get_largest_free_block(internal)));
       }
       http.end();
       continue;

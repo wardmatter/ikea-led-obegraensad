@@ -6,6 +6,10 @@
 #include <app/clusters/time-synchronization-server/DefaultTimeSyncDelegate.h>
 #include <app/clusters/time-synchronization-server/time-synchronization-cluster.h>
 #include <esp_sntp.h>
+#if CONFIG_IDF_TARGET_ESP32C5
+#include <esp_heap_caps.h>
+#include <mbedtls/platform.h>
+#endif
 #include <platform/CHIPDeviceLayer.h>
 #include "config.h"
 #include "core.h"
@@ -174,6 +178,19 @@ static void scroll(Frame &frame, const char *message, uint32_t elapsed, uint32_t
   text(frame, message, x, 5);
 }
 
+#if CONFIG_IDF_TARGET_ESP32C5
+static void *c5TlsCalloc(size_t count, size_t size) {
+  if (size && count > SIZE_MAX / size) return nullptr;
+  // TLS record buffers are large. Keep smaller crypto allocations internal
+  // and put records in PSRAM, leaving contiguous SRAM for Wi-Fi and Matter.
+  if (count * size >= 8192 && psramFound()) {
+    if (auto *buffer = heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))
+      return buffer;
+  }
+  return heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+#endif
+
 void setup() {
   Serial.begin(115200);
   const uint32_t serialWait = millis();
@@ -189,6 +206,12 @@ void setup() {
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   displayBegin();
   Serial.println("Display initialized");
+#if CONFIG_IDF_TARGET_ESP32C5
+  if (psramFound()) {
+    const auto error = mbedtls_platform_set_calloc_free(c5TlsCalloc, heap_caps_free);
+    if (error != 0) Serial.printf("Could not configure C5 TLS allocator: %d\n", error);
+  }
+#endif
   if (!prefs.begin("c6-lamp", false)) {
     Serial.println("Fatal: could not open settings storage");
     while (true) delay(1000);
