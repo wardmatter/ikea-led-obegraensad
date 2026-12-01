@@ -186,7 +186,7 @@ void worker(void *) {
         client->set_network_provider(&network);
         client->set_listener(&listener);
         VisualizerRoleConfig visual;
-        visual.support.buffer_capacity = 4096;
+        visual.support.buffer_capacity = 3072;
         visual.stream.types = {VisualizerDataType::LOUDNESS, VisualizerDataType::BEAT, VisualizerDataType::PEAK};
         visual.stream.rate_max = 20;
         client->add_visualizer(std::move(visual)).set_listener(&visualization);

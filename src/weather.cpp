@@ -4,6 +4,7 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <NetworkClientSecure.h>
+#include <Preferences.h>
 #include <esp_netif.h>
 #include <cstdlib>
 #include "config.h"
@@ -44,13 +45,46 @@ static bool number(JsonVariantConst value, double &out) {
   out = strtod(start, &end);
   return start != end && *end == '\0' && isfinite(out);
 }
+struct WeatherCache {
+  int64_t utcSeconds;
+  int32_t temperature;
+  int32_t code;
+};
+
+static bool validWeather(int temperature, int code) {
+  return temperature >= -99 && temperature <= 99 && code >= 0 && code <= 999;
+}
+
+static void restoreWeather(Preferences &cache, time_t now) {
+  if (cache.getString("location") != WEATHER_LOCATION) return;
+  WeatherCache record{};
+  if (!cache.isKey("reading") || cache.getBytesLength("reading") != sizeof(record) ||
+      cache.getBytes("reading", &record, sizeof(record)) != sizeof(record) ||
+      !validWeather(record.temperature, record.code) ||
+      record.utcSeconds < 1704067200 || record.utcSeconds > now ||
+      now - record.utcSeconds >= WEATHER_STALE_MS / 1000) return;
+  const auto age = uint32_t(now - record.utcSeconds) * 1000;
+  WeatherReading value{true, record.temperature, record.code, millis() - age};
+  xQueueOverwrite(readings, &value);
+  Serial.printf("Weather cache restored: %d C, code %d\n", value.temperature, value.code);
+}
+
 static void worker(void *) {
+  Preferences cache;
+  const bool cacheAvailable = cache.begin("lamp-weather", false);
+  bool restored = false;
   uint8_t request;
   while (true) {
     xQueueReceive(requests, &request, portMAX_DELAY);
     fetching.store(true);
     FetchGuard done;
-    if (!enabled.load() || !weatherNetworkReady() || time(nullptr) < 1704067200) continue;
+    const time_t now = time(nullptr);
+    if (!enabled.load() || now < 1704067200) continue;
+    if (cacheAvailable && !restored) {
+      restoreWeather(cache, now);
+      restored = true;
+    }
+    if (!weatherNetworkReady()) continue;
     // Leave headroom for the resident Sendspin client and incoming connections.
     if (ESP.getFreeHeap() < 40000 ||
         heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 18000) {
@@ -106,6 +140,14 @@ static void worker(void *) {
     }
     WeatherReading value{true, int(lround(temp)), int(code), millis()};
     xQueueOverwrite(readings, &value);
+    if (cacheAvailable) {
+      const WeatherCache record{time(nullptr), value.temperature, value.code};
+      if (cache.getString("location") != WEATHER_LOCATION) {
+        if (cache.isKey("reading")) cache.remove("reading");
+        cache.putString("location", WEATHER_LOCATION);
+      }
+      cache.putBytes("reading", &record, sizeof(record));
+    }
     const char *area = doc["nearest_area"][0]["areaName"][0]["value"] | "IP-detected location";
     Serial.printf("Weather ready: %s, %d C, wttr code %d (%s)\n", area, value.temperature, value.code,
                   WEATHER_LOCATION[0] ? "configured city" : "automatic public-IP location");

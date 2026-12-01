@@ -276,7 +276,7 @@ void loop() {
   }
   wasStarsActive = starsActive;
   sendspinStarsEnable(!pairing.load());
-  weatherEnable(!pairing.load() && !playing);
+  weatherEnable(!pairing.load());
   sendspinStarsPoll();
   Press press = button.update(digitalRead(PIN_BUTTON) == LOW, now);
   if (press != Press::None && press != Press::Reset &&
@@ -339,7 +339,7 @@ void loop() {
   static bool wasWeatherSelected = false;
   static uint32_t weatherAttempt = 0;
   const bool weatherSelected = state.on && state.mode == Mode::Weather &&
-      timeReady && networkReady && !pairing.load() && !playing;
+      timeReady && !pairing.load();
   const auto lastWeather = weatherReading();
   const bool refreshDue = !lastWeather.valid ||
       int32_t(lastWeather.updated - weatherAttempt) < 0 ||
