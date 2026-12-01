@@ -1,0 +1,17 @@
+{
+  "name": "NoiseC",
+  "version": "0.1.31-native-pinned",
+  "license": "MIT",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "include",
+    "flags": [
+      "-DNOISE_USE_REFERENCE_BACKEND=1",
+      "-DNOISE_USE_LIBSODIUM=0",
+      "-DNOISE_USE_CUSTOM_RAND=1",
+      "-DNOISE_USE_PROTOCOL_NAME_TABLE=1",
+      "-DNOISE_USE_FALLBACK=0",
+      "-DNOISE_USE_HFS=0"
+    ]
+  }
+}

@@ -1,0 +1,1 @@
+Reference 256-byte grayscale frames from the original upstream digit/weather bitmap bytes and Screen drawing semantics, including black-pixel overwrites, leading-zero handling, degree signs, icon brightness and temperature positioning. Generated independently of src/ui.cpp from the original HEAD src/signs.cpp, BigClockPlugin, ClockPlugin and WeatherPlugin.

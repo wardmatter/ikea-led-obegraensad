@@ -1,0 +1,9 @@
+esp_toml_version = 1.0
+firmware_images_url = "https://wardmatter.github.io/ikea-led-obegraensad/"
+supported_apps = ["OBEGRANSAD"]
+
+[OBEGRANSAD]
+chipsets = ["ESP32-C6"]
+image.esp32-c6 = "obegraensad-xiao-esp32c6-factory.bin"
+description = "Factory install for Seeed Studio XIAO ESP32C6. Overwrites saved Matter and Sendspin pairing."
+console_baudrate = 115200
