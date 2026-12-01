@@ -3,9 +3,9 @@
 A minimal firmware fork of [ph1p/ikea-led-obegraensad](https://github.com/ph1p/ikea-led-obegraensad), specifically for the **Seeed Studio XIAO ESP32C6** and the lamp's original 16×16 monochrome LED panel.
 
 - Matter dimmable light: power and global brightness.
-- Standard Matter **Mode Select** server (cluster `0x0050`): Big Clock, Small Clock, Weather, Moon, Sendspin Stars and Sendspin Bars.
+- Standard Matter **Mode Select** server (cluster `0x0050`): Big Clock, Small Clock, Weather, Moon, Sendspin Stars and Sendspin Terrain.
 - External button: cycle the six modes and off; hold for ten seconds to reset Matter and show the pairing code after reboot.
-- Automatic pairing on an uncommissioned device. No Wi-Fi captive portal, web console, DDP, games, scheduler, filesystem or OTA updater. The Sendspin mode runs its protocol WebSocket listener only while active.
+- Automatic pairing on an uncommissioned device. No Wi-Fi captive portal, web console, DDP, games, scheduler, filesystem or OTA updater. The Sendspin listener stays available in every display mode once Wi-Fi is ready.
 - Original upstream clock digits, weather icons, degree/minus signs and layouts.
 - A plain moon compensated for the 36 cm wide × 52 cm tall panel, with a clearly dimmed dark hemisphere.
 
@@ -62,7 +62,7 @@ This pinned Arduino SDK uses its development Matter identity, test attestation c
 
 A short button press cycles:
 
-**Big Clock → Small Clock → Weather → Moon → Sendspin Stars → Sendspin Bars → Off → Big Clock**
+**Big Clock → Small Clock → Weather → Moon → Sendspin Stars → Sendspin Terrain → Off → Big Clock**
 
 Matter On/Off resumes the selected mode. A physical button press from off starts Big Clock. Brightness affects the entire panel through active-low output-enable PWM. Mode Select changes the selected mode without forcing the light on. Local button changes report the updated mode and power to Matter. Settings are saved after two seconds without further changes, reducing flash writes while dimming.
 
@@ -73,7 +73,7 @@ Matter On/Off resumes the selected mode. A physical button press from off starts
 | 2 | Weather | Weather icon and temperature in °C |
 | 3 | Moon | Lunar phase with a dim dark hemisphere |
 | 4 | Sendspin Stars | Beat-triggered stars with loudness-controlled brightness |
-| 5 | Sendspin Bars | 16 frequency columns with falling bars |
+| 5 | Sendspin Terrain | Tilted dot grid with frequency heights and recent history |
 
 Mode labels and values are supplied directly by firmware through `SupportedModes`, with `CurrentMode` and `ChangeToMode`. No custom factory partition is needed. Controller support for showing a Mode Select UI varies; a controller must support cluster `0x0050` to expose the selector. Power and brightness remain available through the standard light clusters.
 
@@ -130,11 +130,11 @@ The original project's MIT license and attribution remain in `LICENSE`.
 
 ## Native Sendspin stars
 
-The lamp advertises “OBEGRANSAD Stars” through `_sendspin._tcp` while Stars or Bars is selected and the light is on. Its encrypted Sendspin listener uses port 8928 and `/sendspin`. The Sendspin logo marks standby. After ten minutes without visualizer data, the lamp returns to Small Clock and reports the mode change to Matter. Pairing is separate from Matter: enter the six-digit code scrolled on the lamp (also printed over USB) in Music Assistant when requested. The pinned upstream libraries and licenses are under `lib/`; Sendspin requires C++20 and ESP-IDF 5.5.2 or newer. A documented HTTP-server compatibility patch is required for Arduino’s prebuilt IDF 5.5.5.
+The lamp advertises “OBEGRANSAD Stars” through `_sendspin._tcp` whenever Wi-Fi is ready and Matter commissioning is closed. Its encrypted Sendspin listener uses port 8928 and `/sendspin`. The Sendspin logo marks standby. After ten minutes without visualizer data, the lamp returns to Small Clock and reports the mode change to Matter. Pairing is separate from Matter: enter the six-digit code scrolled on the lamp (also printed over USB) in Music Assistant when requested. The pinned upstream libraries and licenses are under `lib/`; Sendspin requires C++20 and ESP-IDF 5.5.2 or newer. A documented HTTP-server compatibility patch is required for Arduino’s prebuilt IDF 5.5.5.
 
-Only visualizer data is requested: loudness, beats, peaks, and a 16-bin spectrum at up to 20 Hz. Bars shows the frequency bins from bass on the left to treble on the right, with fast rise and gradual fall. If the server omits the spectrum, Bars uses a wide loudness meter. The lamp does not receive or decode audio. Each beat creates five times the original burst of unique dots (10–40, or up to 45 on downbeats); faster beats increase density and louder passages increase brightness. Each star fades independently to black over a random 1.8–3.8 seconds. There are at most 240 stars, using under 2 KB for the fixed renderer; a full sky replaces its faintest star first. If the server supplies no musical beat channel, transient peaks provide the fallback. Peak sensitivity is 16/255 with a 180 ms retrigger interval. Fresh non-silent loudness samples also add two dots every 400 ms when no rhythm trigger has arrived for 600 ms, keeping sustained passages visible. A square-root brightness curve lifts quieter dots while preserving louder/brighter behavior. Silence or stalled samples produce no new stars; existing dots fade out.
+Only visualizer data is requested: loudness, beats, peaks, and a 16-bin spectrum at up to 20 Hz. Terrain combines the spectrum into eight frequency bands, and five rows of recent samples. A corner-on perspective view sends the frequency and history axes diagonally into depth. Distant dots draw closer together and dim. Magnitude raises each dot. When the server only supplies loudness, the rows rise together. The lamp does not receive or decode audio. Each beat creates five times the original burst of unique dots (10–40, or up to 45 on downbeats); faster beats increase density and louder passages increase brightness. Each star fades independently to black over a random 1.8–3.8 seconds. There are at most 240 stars, using under 2 KB for the fixed renderer; a full sky replaces its faintest star first. If the server supplies no musical beat channel, transient peaks provide the fallback. Peak sensitivity is 16/255 with a 180 ms retrigger interval. Fresh non-silent loudness samples also add two dots every 400 ms when no rhythm trigger has arrived for 600 ms, keeping sustained passages visible. A square-root brightness curve lifts quieter dots while preserving louder/brighter behavior. Silence or stalled samples produce no new stars; existing dots fade out.
 
-Weather fetching pauses while the native client runs to avoid overlapping TLS and Sendspin allocations. Exiting both visualizer modes stops the client and resumes weather. Testing on November 17, 2026 with the user’s Music Assistant and HomePod Mini Green confirmed discovery, encrypted PIN pairing, group membership as a screen, and receipt of real visualizer data. Listening with Matter connected measured approximately 53–55 KB free heap; the first live stream measured 52,004 bytes free. Its first capture recorded 494 loudness updates and 31 peak events, with 14 fallback rhythm triggers. The server supplied no musical BEAT channel for that playback, so this verifies transient-driven rhythm rather than analyzed musical beats. USB diagnostics count received loudness, beat and peak events so an actual server stream can be distinguished from discovery alone. USB `s` selects Stars and `c` returns to Big Clock for bench testing.
+New playback wakes the panel in Stars. Mode changes during playback leave the Sendspin session connected. Weather fetching is deferred during playback or when available heap is below the TLS headroom guard. Testing on November 17, 2026 with the user’s Music Assistant and HomePod Mini Green confirmed discovery, encrypted PIN pairing, group membership as a screen, and receipt of real visualizer data. Listening with Matter connected measured approximately 53–55 KB free heap; the first live stream measured 52,004 bytes free. Its first capture recorded 494 loudness updates and 31 peak events, with 14 fallback rhythm triggers. The server supplied no musical BEAT channel for that playback, so this verifies transient-driven rhythm rather than analyzed musical beats. USB diagnostics count received loudness, beat and peak events so an actual server stream can be distinguished from discovery alone. USB `s` selects Stars and `c` returns to Big Clock for bench testing.
 
 The user confirmed that the initial native Sendspin stars responded to music and the display was stable. The subsequent density/fade revision multiplies each burst by five and retains the same streaming and display-refresh paths.
 

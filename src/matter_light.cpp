@@ -12,7 +12,7 @@ class Modes final : public ms::SupportedModesManager {
 public:
   void begin(chip::EndpointId endpoint) {
     endpoint_ = endpoint;
-    const char *labels[] = {"Big Clock", "Small Clock", "Weather", "Moon", "Sendspin Stars", "Sendspin Bars"};
+    const char *labels[] = {"Big Clock", "Small Clock", "Weather", "Moon", "Sendspin Stars", "Sendspin Terrain"};
     for (unsigned i = 0; i < lamp::MODE_COUNT; ++i) {
       options_[i].mode = i;
       options_[i].label = chip::CharSpan::fromCharString(labels[i]);

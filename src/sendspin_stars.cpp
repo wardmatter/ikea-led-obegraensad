@@ -210,7 +210,10 @@ bool sendspinStarsPairingCode(char (&out)[8]) {
   portENTER_CRITICAL(&codeLock); memcpy(out, pairingCode, 8); portEXIT_CRITICAL(&codeLock);
   return out[0] != 0;
 }
+static void updateTerrain(uint32_t now);
+
 void sendspinStarsPoll() {
+  updateTerrain(millis());
   sky.setLoudness(loudness.load());
   Event event;
   while (xQueueReceive(events, &event, 0) == pdTRUE) {
@@ -223,27 +226,53 @@ bool sendspinStarsPlaying() {
   return streaming.load() && uint32_t(millis() - lastStreamData.load()) < 3000;
 }
 
-static void drawBars(lamp::Frame &frame, uint32_t now) {
-  static uint8_t heights[spectrumColumns] = {};
-  static uint32_t lastFrame = 0;
+static uint8_t terrain[5][8] = {};
+static uint32_t terrainUpdated = 0;
+static unsigned terrainRows = 0;
+
+static void updateTerrain(uint32_t now) {
+  if (!sendspinStarsPlaying()) {
+    terrainRows = 0;
+    return;
+  }
+  if (terrainRows && uint32_t(now - terrainUpdated) < 100) return;
+  terrainUpdated = now;
   SpectrumFrame spectrum{};
   const bool frequencyData = hasSpectrum.load() && xQueuePeek(spectrumFrames, &spectrum, 0) == pdTRUE;
-  const unsigned decay = (uint32_t(now - lastFrame) + 49) / 50;
-  lastFrame = now;
-  for (unsigned x = 0; x < spectrumColumns; ++x) {
-    // A single wide loudness meter is the fallback when the server has no spectrum.
-    uint16_t level = frequencyData ? spectrum.levels[x] : loudness.load();
-    unsigned target = (unsigned(level) * 16 + 32767) / 65535;
-    if (target >= heights[x]) heights[x] = target;
-    else heights[x] -= std::min<unsigned>(decay, heights[x] - target);
-    for (unsigned y = 0; y < heights[x]; ++y)
-      frame.dot(x, 15 - y);
+  memmove(terrain[1], terrain[0], sizeof(terrain) - sizeof(terrain[0]));
+  const unsigned level = loudness.load();
+  for (unsigned band = 0; band < 8; ++band) {
+    const unsigned amplitude = frequencyData
+        ? (unsigned(spectrum.levels[2 * band]) + spectrum.levels[2 * band + 1]) / 2
+        : level;
+    terrain[0][band] = (amplitude * 7 + 32767) / 65535;
+  }
+  if (terrainRows < 5) ++terrainRows;
+}
+
+static void drawTerrain(lamp::Frame &frame) {
+  // View a square ground plane from above one corner. Both grid axes
+  // retreat from the camera, and perspective compresses the far corner.
+  for (int distance = 15; distance >= 0; --distance) {
+    for (unsigned row = 0; row < terrainRows; ++row) {
+      for (unsigned band = 0; band < 8; ++band) {
+        const int frequency = 7 - int(band);
+        const int history = 2 * int(row);
+        const int depth = frequency + history;
+        if (depth != distance) continue;
+        const float perspective = 18.0f / (18.0f + depth);
+        const float lift = terrain[row][band] * 1.15f;
+        const int x = lroundf(7.5f + (frequency - history) * 1.30f * perspective);
+        const int y = lroundf(15.0f - (depth * 0.87f + lift) * perspective);
+        frame.dot(x, y, uint8_t(244 - depth * 9));
+      }
+    }
   }
 }
 
-void sendspinStarsDraw(lamp::Frame &frame, uint32_t now, bool bars) {
+void sendspinStarsDraw(lamp::Frame &frame, uint32_t now, bool terrainMode) {
   if (sendspinStarsPlaying()) {
-    if (bars) drawBars(frame, now);
+    if (terrainMode) drawTerrain(frame);
     else sky.draw(frame, now);
   } else if (failed.load()) {
     lamp::text(frame, "ERR", 1, 5);

@@ -1,3 +1,4 @@
+#include <esp_heap_caps.h>
 #include <Arduino.h>
 #include <atomic>
 #include <ArduinoJson.h>
@@ -50,6 +51,9 @@ static void worker(void *) {
     fetching.store(true);
     FetchGuard done;
     if (!enabled.load() || !weatherNetworkReady() || time(nullptr) < 1704067200) continue;
+    // Leave headroom for the resident Sendspin client and incoming connections.
+    if (ESP.getFreeHeap() < 40000 ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 18000) continue;
     NetworkClientSecure client;
     client.setCACertBundle(certBundleStart, certBundleEnd - certBundleStart);
     client.setTimeout(8000);

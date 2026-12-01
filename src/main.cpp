@@ -212,11 +212,21 @@ void loop() {
     state.mode = selected;
     markDirty();
   }
-  const bool starsActive = state.on && (state.mode == Mode::SendspinStars || state.mode == Mode::SendspinBars) && !pairing.load();
+  const bool playing = sendspinStarsPlaying();
+  static bool wasPlaying = false;
+  // Switch once per playback session so a manual choice stays usable mid-song.
+  if (!pairing.load() && playing && !wasPlaying) {
+    State next = state;
+    next.on = true;
+    next.mode = Mode::SendspinStars;
+    applyLocalState(next);
+  }
+  wasPlaying = playing;
+  const bool starsActive = state.on && (state.mode == Mode::SendspinStars || state.mode == Mode::SendspinTerrain) && !pairing.load();
   static bool wasStarsActive = false;
   static uint32_t lastStarsUse = 0;
   if (starsActive) {
-    if (!wasStarsActive || sendspinStarsPlaying()) lastStarsUse = now;
+    if (!wasStarsActive || playing) lastStarsUse = now;
     if (uint32_t(now - lastStarsUse) >= 600000) {
       State next = state;
       next.mode = Mode::SmallClock;
@@ -224,8 +234,8 @@ void loop() {
     }
   }
   wasStarsActive = starsActive;
-  weatherEnable(!starsActive && !sendspinStarsBusy());
-  sendspinStarsEnable(starsActive);
+  sendspinStarsEnable(!pairing.load());
+  weatherEnable(!pairing.load() && !playing);
   sendspinStarsPoll();
   Press press = button.update(digitalRead(PIN_BUTTON) == LOW, now);
   if (press != Press::None && press != Press::Reset &&
@@ -289,11 +299,16 @@ void loop() {
   if (uint32_t(now - rendered) >= 50) {
     rendered = now;
     Frame frame;
-    bool pairingVisible = pairing.load();
-    // Pairing stays visible even if the controller or stored state is off.
-    displayBrightness(pairingVisible ? 96 : (state.on ? state.brightness : 0));
+    const bool pairingVisible = pairing.load();
+    char sendspinCode[8];
+    const bool sendspinPairing = !pairingVisible && sendspinStarsPairingCode(sendspinCode);
+    displayBrightness((pairingVisible || sendspinPairing) ? 96 : (state.on ? state.brightness : 0));
     if (pairingVisible) scroll(frame, pairingText, now - pairingStarted);
-    else if (state.on) {
+    else if (sendspinPairing) {
+      char message[24];
+      snprintf(message, sizeof(message), "SENDSPIN %s   ", sendspinCode);
+      scroll(frame, message, now);
+    } else if (state.on) {
       switch (state.mode) {
         case Mode::BigClock:
         case Mode::SmallClock:
@@ -311,14 +326,9 @@ void loop() {
           break;
         }
         case Mode::SendspinStars:
-        case Mode::SendspinBars: {
-          char code[8];
-          if (sendspinStarsPairingCode(code)) {
-            char message[24]; snprintf(message, sizeof(message), "SENDSPIN %s   ", code);
-            scroll(frame, message, now);
-          } else sendspinStarsDraw(frame, now, state.mode == Mode::SendspinBars);
+        case Mode::SendspinTerrain:
+          sendspinStarsDraw(frame, now, state.mode == Mode::SendspinTerrain);
           break;
-        }
         case Mode::Moon:
           if (timeReady) {
             const double phase = moonPhase(utc);
