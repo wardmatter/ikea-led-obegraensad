@@ -179,8 +179,13 @@ void worker(void *) {
         config.max_pairing_records = 5;
         config.pairing_code_out_channels = {SendspinPairingCodeChannel::DISPLAY};
         config.pairing_code_formats = {SendspinPairingCodeFormat::DIGITS};
+#if CONFIG_IDF_TARGET_ESP32C5
+        config.inbound_ring_location = MemoryLocation::PREFER_EXTERNAL;
+        config.noise_buffer_location = MemoryLocation::PREFER_EXTERNAL;
+#else
         config.inbound_ring_location = MemoryLocation::PREFER_INTERNAL;
         config.noise_buffer_location = MemoryLocation::PREFER_INTERNAL;
+#endif
         client = std::make_unique<SendspinClient>(std::move(config));
         client->set_persistence_provider(&persistence);
         client->set_network_provider(&network);

@@ -1,11 +1,11 @@
-name: ESP32-C6 firmware
+name: XIAO ESP32-C5 and ESP32-C6 firmware
 on:
   push:
   pull_request:
   workflow_dispatch:
 
 concurrency:
-  group: esp32-c6-firmware-${{ github.ref }}
+  group: obegraensad-firmware-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -23,14 +23,25 @@ jobs:
       - run: tools/test.sh
       - run: pio run -e esp32-c6
       - run: python tools/package_web_flash.py .pio/build/esp32-c6 dist
+      - run: pio run -e esp32-c5
+      - run: python tools/package_web_flash.py .pio/build/esp32-c5 dist esp32-c5
       - uses: actions/upload-artifact@v4
         with:
           name: esp32-c6-firmware
           path: |
-            dist/*.bin
+            dist/*esp32c6*.bin
             lib/Sendspin/UPSTREAM.md
             .pio/build/esp32-c6/bootloader.bin
             .pio/build/esp32-c6/partitions.bin
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esp32-c5-firmware
+          path: |
+            dist/*esp32c5*.bin
+            lib/Sendspin/UPSTREAM.md
+            .pio/build/esp32-c5/bootloader.bin
+            .pio/build/esp32-c5/partitions.bin
           if-no-files-found: error
       - uses: actions/upload-pages-artifact@v3
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

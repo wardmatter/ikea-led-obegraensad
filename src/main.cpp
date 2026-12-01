@@ -10,6 +10,7 @@
 #include "config.h"
 #include "core.h"
 #include "display.h"
+#include "firmware_update.h"
 #include "weather.h"
 #include "matter_light.h"
 #include "sendspin_stars.h"
@@ -177,12 +178,14 @@ void setup() {
   Serial.begin(115200);
   const uint32_t serialWait = millis();
   while (!Serial && uint32_t(millis() - serialWait) < 1500) delay(10);
-  Serial.println("OBEGRANSAD XIAO ESP32C6: starting");
+  Serial.println("OBEGRANSAD " ARDUINO_BOARD ": starting");
+#if CONFIG_IDF_TARGET_ESP32C6
   // XIAO ESP32C6 RF switch: enable power and select the onboard antenna.
   pinMode(WIFI_ENABLE, OUTPUT);
   digitalWrite(WIFI_ENABLE, LOW);
   pinMode(WIFI_ANT_CONFIG, OUTPUT);
   digitalWrite(WIFI_ANT_CONFIG, LOW);
+#endif
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   displayBegin();
   Serial.println("Display initialized");
@@ -218,6 +221,7 @@ void setup() {
   Serial.println("Matter root configured: Wi-Fi, TimeSync, no Thread diagnostics");
   // BLE commissioning supplies Wi-Fi credentials, without an AP or web console.
   Matter.begin();
+  firmwareUpdateBegin();
   if (chip::DeviceLayer::PlatformMgr().ScheduleWork(readInitialPairing, 0) != CHIP_NO_ERROR)
     pairingError.store(true);
   setenv("TZ", TIMEZONE, 1);
@@ -276,14 +280,16 @@ void loop() {
     }
   }
   wasStarsActive = starsActive;
-  sendspinStarsEnable(!pairing.load());
-  weatherEnable(!pairing.load());
+  const bool updating = firmwareUpdateBusy();
+  sendspinStarsEnable(!pairing.load() && !updating);
+  weatherEnable(!pairing.load() && !updating);
+  firmwareUpdatePoll();
   sendspinStarsPoll();
   Press press = button.update(digitalRead(PIN_BUTTON) == LOW, now);
   if (press != Press::None && press != Press::Reset &&
       chip::DeviceLayer::PlatformMgr().ScheduleWork(reportSwitch, static_cast<intptr_t>(press)) != CHIP_NO_ERROR)
     Serial.println("Could not report button event to Matter");
-  if (press == Press::Reset) {
+  if (press == Press::Reset && !updating) {
     if (chip::DeviceLayer::PlatformMgr().ScheduleWork(
         [](intptr_t) { Matter.decommission(); }, 0) != CHIP_NO_ERROR)
       Serial.println("Could not schedule Matter reset");
@@ -296,6 +302,9 @@ void loop() {
   // The normal controls remain the button and Matter Mode Select.
   if (Serial.available()) {
     char command = Serial.read();
+#if CONFIG_IDF_TARGET_ESP32C5
+    if (command == 'u') firmwareUpdatePrintAccess();
+#endif
     if (!pairing.load() && (command == 's' || command == 'c' || command == 'w')) {
       State next = state; next.on = true;
       next.mode = command == 's' ? Mode::SendspinStars : command == 'w' ? Mode::Weather : Mode::BigClock;
@@ -355,7 +364,7 @@ void loop() {
   const bool refreshDue = !lastWeather.valid ||
       int32_t(lastWeather.updated - weatherAttempt) < 0 ||
       uint32_t(now - lastWeather.updated) >= WEATHER_INTERVAL_MS;
-  if (timeReady && !pairing.load() && !weatherBusy() &&
+  if (timeReady && !pairing.load() && !weatherBusy() && !updating &&
       (weatherRefreshPending ||
        (weatherSelected && refreshDue && uint32_t(now - weatherAttempt) >= 15000))) {
     weatherRefreshPending = false;
@@ -370,13 +379,15 @@ void loop() {
     const bool pairingVisible = pairing.load();
     char sendspinCode[8];
     const bool sendspinPairing = !pairingVisible && sendspinStarsPairingCode(sendspinCode);
-    displayBrightness((pairingVisible || sendspinPairing) ? 96 : (state.on ? state.brightness : 0));
+    const char *updateMessage = firmwareUpdateMessage();
+    displayBrightness((pairingVisible || sendspinPairing || updateMessage) ? 96 : (state.on ? state.brightness : 0));
     constexpr uint32_t pairingScrollMsPerPixel = 220;
     static bool wasSendspinPairing = false;
     static uint32_t sendspinPairingStarted = 0;
     if (sendspinPairing && !wasSendspinPairing) sendspinPairingStarted = now;
     wasSendspinPairing = sendspinPairing;
     if (pairingVisible) scroll(frame, pairingText, now - pairingStarted, pairingScrollMsPerPixel);
+    else if (updateMessage) scroll(frame, updateMessage, now);
     else if (sendspinPairing) {
       char message[24];
       snprintf(message, sizeof(message), "SENDSPIN %s   ", sendspinCode);

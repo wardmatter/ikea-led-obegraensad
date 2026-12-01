@@ -7,11 +7,11 @@
 #include "display.h"
 #include "panel_stream.h"
 
-// The C6's SPI2 and a priority-3, cache-safe GPTimer interrupt own refresh.
+// SPI2 and a priority-3, cache-safe GPTimer interrupt own refresh.
 // No FreeRTOS wakeup, SPI mutex, logging or flash access is used in this ISR.
 // Hardware CS is the lamp latch: it rises once all 256 bits have shifted.
-#if !CONFIG_IDF_TARGET_ESP32C6
-#error "This register-level refresh driver is specifically for ESP32-C6."
+#if !CONFIG_IDF_TARGET_ESP32C6 && !CONFIG_IDF_TARGET_ESP32C5
+#error "This register-level refresh driver supports ESP32-C5 and ESP32-C6."
 #endif
 #if !CONFIG_GPTIMER_ISR_HANDLER_IN_IRAM
 #error "Grayscale refresh requires the SDK cache-safe GPTimer ISR."

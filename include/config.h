@@ -1,6 +1,16 @@
 #pragma once
 #include <cstdint>
 
+// Use the board-specific header labels in the README.
+#if defined(CONFIG_IDF_TARGET_ESP32C5)
+constexpr int PIN_ENABLE = 1;  // D0, active-low output enable
+constexpr int PIN_DATA = 10;   // D10 / MOSI
+constexpr int PIN_CLOCK = 8;   // D8 / SCK
+constexpr int PIN_LATCH = 23;  // D4, avoids the D3/GPIO7 boot strap
+constexpr int PIN_BUTTON = 0;  // D1, button to GND
+constexpr char C5_OTA_URL[] =
+    "https://wardmatter.github.io/ikea-led-obegraensad/obegraensad-xiao-esp32c5-app.bin";
+#else
 // Seeed Studio XIAO ESP32C6: raw GPIO numbers, with board silk labels below.
 // External button to GND. Keep USB, BOOT, antenna switch and onboard LED free.
 constexpr int PIN_ENABLE = 0;  // D0, active-low output enable
@@ -8,6 +18,7 @@ constexpr int PIN_DATA = 18;   // D10 / MOSI
 constexpr int PIN_CLOCK = 19;  // D8 / SCK
 constexpr int PIN_LATCH = 21;  // D3
 constexpr int PIN_BUTTON = 1;  // D1
+#endif
 constexpr unsigned DISPLAY_ROTATION = 0;  // clockwise quarter turns: 0..3
 
 // POSIX TZ syntax. Default: China Standard Time, no daylight saving.

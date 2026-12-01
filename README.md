@@ -1,13 +1,13 @@
 # IKEA OBEGRÄNSAD with Matter and Sendspin
 
-This demo brings **Matter and Sendspin together on an Espressif ESP32-C6**. I used a Seeed Studio XIAO ESP32C6 to drive the original 16 × 16 LED panel in the IKEA OBEGRÄNSAD lamp. Matter handles power, brightness and display mode. Sendspin turns the music playing in Music Assistant into stars or expanding ripples.
+This demo brings **Matter and Sendspin together on Espressif ESP32-C6 and ESP32-C5**. A Seeed Studio XIAO drives the original 16 × 16 LED panel in the IKEA OBEGRÄNSAD lamp. Matter handles power, brightness and display mode. Sendspin turns the music playing in Music Assistant into stars or expanding ripples.
 
 The lamp also works as a clock, weather display and moon phase display. The music still plays through your speakers. The lamp receives the timing and visualizer data it needs to animate the LEDs.
 
 ## What you’ll need
 
 - An IKEA OBEGRÄNSAD LED wall lamp and its original 5 V supply
-- A Seeed Studio XIAO ESP32C6, a momentary push button and wiring
+- A Seeed Studio XIAO ESP32-C6 or ESP32-C5, a momentary push button and wiring
 - A USB data cable and desktop Chrome
 - A Matter controller and Wi-Fi for setup
 - Music Assistant with its Sendspin provider enabled if you want music visuals
@@ -16,19 +16,21 @@ This is a DIY demo with development Matter credentials. Controller support for M
 
 ## 1. Connect the XIAO to the lamp
 
-Disconnect power and detach the original controller before connecting the XIAO to the panel. Keep the original 5 V supply for the lamp and share ground with the XIAO. The XIAO’s GPIO pins use 3.3 V logic. Keep the panel’s 5 V supply wire separate from the GPIO pins. See the [original lamp modification guide](https://github.com/ph1p/ikea-led-obegraensad#the-panels) and [XIAO pin map](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/#pin-map).
+Disconnect power and detach the original controller before connecting the XIAO to the panel. Keep the original 5 V supply for the lamp and share ground with the XIAO. The XIAO’s GPIO pins use 3.3 V logic. Keep the panel’s 5 V supply wire separate from the GPIO pins. See the [original lamp modification guide](https://github.com/ph1p/ikea-led-obegraensad#the-panels) and official [C6 pin map](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/#pin-map) and [C5 pin map](https://wiki.seeedstudio.com/xiao_esp32c5_getting_started/#pin-map).
 
-| Lamp or button connection | XIAO pin |
-| --- | --- |
-| Panel data input (DI / IN) | D10 / MOSI (GPIO18) |
-| Panel clock (CLK) | D8 / SCK (GPIO19) |
-| Panel latch (CLA) | D3 (GPIO21) |
-| Panel output enable (EN) | D0 (GPIO0) |
-| Panel ground | GND |
-| Button, one terminal | D1 (GPIO1) |
-| Button, other terminal | GND |
+Use the labels printed on the XIAO. The latch moves from **D3 on the C6** to **D4 on the C5** to avoid the C5’s GPIO7 boot strap.
 
-The panel’s **EN** goes to **D0**. The XIAO’s own **EN/reset** pin has a different purpose.
+| Lamp or button connection | XIAO ESP32-C6 | XIAO ESP32-C5 |
+| --- | --- | --- |
+| Panel data input (DI / IN) | D10 / GPIO18 | D10 / GPIO10 |
+| Panel clock (CLK) | D8 / GPIO19 | D8 / GPIO8 |
+| Panel latch (CLA) | D3 / GPIO21 | D4 / GPIO23 |
+| Panel output enable (EN) | D0 / GPIO0 | D0 / GPIO1 |
+| Panel ground | GND | GND |
+| Button, one terminal | D1 / GPIO1 | D1 / GPIO0 |
+| Button, other terminal | GND | GND |
+
+The panel’s **EN** goes to **D0**. The XIAO’s own **EN/reset** pin has a different purpose. Use the external button on D1 for mode changes and leave the board’s **BOOT** button available for USB flashing.
 
 ## 2. Flash the firmware in Chrome
 
@@ -36,13 +38,25 @@ The panel’s **EN** goes to **D0**. The XIAO’s own **EN/reset** pin has a dif
 2. In desktop Chrome, open [ESP Launchpad for OBEGRANSAD](https://espressif.github.io/esp-launchpad/?flashConfigURL=https%3A%2F%2Fwardmatter.github.io%2Fikea-led-obegraensad%2Flaunchpad.toml).
 3. Click **Connect**, choose the XIAO’s serial port, then select **OBEGRANSAD** and flash. If the board won’t connect, hold its **BOOT** button while plugging it in, then release and try again.
 
-Quick Start installs the latest successful GitHub build and clears saved settings and pairings. **Already running this firmware?** To keep your pairings, download the [app-only binary](https://wardmatter.github.io/ikea-led-obegraensad/obegraensad-xiao-esp32c6-app.bin), use Launchpad’s **DIY** tab, and write it at `0x20000` with erase disabled. This update path requires the same partition layout. Both methods use USB.
+Quick Start installs the latest successful GitHub build for the detected chip and clears saved settings and pairings. Use it for the first install. C5 and C6 firmware are separate.
+
+- **Updating a C6:** Download the [C6 app-only binary](https://wardmatter.github.io/ikea-led-obegraensad/obegraensad-xiao-esp32c6-app.bin), use Launchpad’s **DIY** tab, and write it at `0x20000` with erase disabled. This preserves pairings on a board using this project’s C6 partition layout.
 
 ## 3. Add the lamp to Matter
 
 On first boot, the display scrolls **PAIR** and an 11-digit setup code in the form `1234-567-8901`. In your Matter controller, choose **Add device** and enter the code manually. The USB serial monitor at 115200 baud also prints the code and a QR link.
 
 Once paired, try on/off and brightness. Use **Mode Select** if your controller exposes it. Hold the external button for **10 seconds** when you want to reset Matter. The lamp clears its Matter pairing and Wi-Fi setup, reboots and scrolls the setup code again.
+
+### Update a C5 over Wi-Fi
+
+Once the C5 is paired and on Wi-Fi, open a USB serial monitor at 115200 baud for the first setup. Type `u` to see the lamp’s update address, username and unique password. Save these details for later. The address uses the lamp’s local IP and port `8080`.
+
+1. Open the update address from a browser on the same trusted network and sign in as `lamp`.
+2. Choose **Check for update**. The lamp checks the C5 firmware published by this repository’s latest successful GitHub build.
+3. If it finds a different build, choose **Install update**. The lamp downloads it over HTTPS, verifies it, and restarts into the other app slot. Pairings and settings are stored separately. Sendspin pauses during the check and install.
+
+The browser panel is for your local network. Keep it off the public internet. The first install needs USB, and subsequent updates use Wi-Fi. The C5 uses its 8 MB flash for two app slots and its separate 8 MB PSRAM for working memory. The C6 still uses USB updates.
 
 ## 4. Play music with Sendspin
 
@@ -62,7 +76,7 @@ Weather uses wttr.in to infer the city from the lamp’s public IP. It keeps the
 
 ## Build it yourself
 
-The project uses Arduino-ESP32 on ESP-IDF with PlatformIO. The board, SDK versions and build flags are in [platformio.ini](platformio.ini).
+The project uses Arduino-ESP32 on ESP-IDF with PlatformIO. The board, SDK versions and build flags are in [platformio.ini](platformio.ini). Use `-e esp32-c5` for the C5 and `-e esp32-c6` for the C6. Forks that publish C5 updates should set `C5_OTA_URL` in [include/config.h](include/config.h) to their own public HTTPS C5 app binary.
 
 ```sh
 python3 -m venv .venv
