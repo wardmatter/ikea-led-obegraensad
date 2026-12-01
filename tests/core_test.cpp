@@ -89,6 +89,16 @@ int main(int argc, char **) {
   for (const auto &sample : {std::array<int,3>{12,34,1}, {9,5,1}, {0,0,1}, {12,34,0}, {9,5,0}}) {
     Frame frame; clock(frame, sample[0], sample[1], sample[2]);
     char name[64]; std::snprintf(name, sizeof(name), "clock-%d-%d-%d", sample[0], sample[1], sample[2]);
+    if (sample[2] && sample[0] < 10) {
+      // The big clock's new leading hour zero matches the minute-tens zero.
+      bool lit = false;
+      for (int y = 0; y < 7; ++y) for (int x = 0; x < 8; ++x) {
+        assert(frame.pixels[y * 16 + x] == frame.pixels[(y + 8) * 16 + x]);
+        lit |= frame.pixels[y * 16 + x] != 0;
+        frame.dot(x, y, 0); // Compare the remaining pixels with upstream.
+      }
+      assert(lit);
+    }
     originalFrame(name, frame);
   }
   for (const auto &sample : {std::array<int,2>{23,296}, {-12,338}, {9,113}, {0,119}, {-1,143}, {23,116}, {23,386}}) {

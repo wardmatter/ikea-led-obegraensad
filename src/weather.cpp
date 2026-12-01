@@ -10,11 +10,10 @@
 #include "config.h"
 #include "weather.h"
 
-static QueueHandle_t requests, readings;
+static QueueHandle_t readings;
 static std::atomic<bool> enabled{true}, fetching{false};
 void weatherEnable(bool value) { enabled.store(value); }
 bool weatherBusy() { return fetching.load(); }
-struct FetchGuard { ~FetchGuard() { fetching.store(false); } };
 extern const uint8_t certBundleStart[] asm("_binary_x509_crt_bundle_start");
 extern const uint8_t certBundleEnd[] asm("_binary_x509_crt_bundle_end");
 
@@ -69,107 +68,112 @@ static void restoreWeather(Preferences &cache, time_t now) {
   Serial.printf("Weather cache restored: %d C, code %d\n", value.temperature, value.code);
 }
 
-static void worker(void *) {
+static void fetchWeather() {
+  static bool restored = false;
   Preferences cache;
   const bool cacheAvailable = cache.begin("lamp-weather", false);
-  bool restored = false;
-  uint8_t request;
-  while (true) {
-    xQueueReceive(requests, &request, portMAX_DELAY);
-    fetching.store(true);
-    FetchGuard done;
-    const time_t now = time(nullptr);
-    if (!enabled.load() || now < 1704067200) continue;
-    if (cacheAvailable && !restored) {
-      restoreWeather(cache, now);
-      restored = true;
-    }
-    if (!weatherNetworkReady()) continue;
-    // Report actual SRAM contiguity even on boards with a large PSRAM pool.
-    constexpr auto internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    const size_t largestInternal = heap_caps_get_largest_free_block(internal);
-#if CONFIG_IDF_TARGET_ESP32C5
-    const bool externalTls = psramFound() &&
-        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) >= 40000;
-#else
-    constexpr bool externalTls = false;
-#endif
-    const size_t freeInternal = heap_caps_get_free_size(internal);
-    if (freeInternal < (externalTls ? 16000 : 40000) ||
-        largestInternal < (externalTls ? 4096 : 18000)) {
-      Serial.printf("Weather deferred: free_internal=%u largest_internal=%u\n",
-                    unsigned(freeInternal), unsigned(largestInternal));
-      continue;
-    }
-    NetworkClientSecure client;
-    client.setCACertBundle(certBundleStart, certBundleEnd - certBundleStart);
-    client.setTimeout(8000);
-    client.setHandshakeTimeout(8);
-    HTTPClient http;
-    // Same service and JSON format as the original WeatherPlugin. Empty city
-    // uses wttr.in's public-IP location detection, without a separate API.
-    String url = "https://wttr.in/" + encodeLocation(WEATHER_LOCATION) + "?format=j2&lang=en";
-    http.useHTTP10(true); // getStream() then contains plain JSON, not chunk framing
-    http.setReuse(false);
-    http.setConnectTimeout(8000);
-    http.setTimeout(8000);
-    http.setUserAgent("OBEGRAENSAD-Matter/1.1");
-    if (!http.begin(client, url)) continue;
-    int status = http.GET();
-    if (status != HTTP_CODE_OK) {
-      Serial.printf("Weather fetch failed: HTTP %d (%s)\n", status, HTTPClient::errorToString(status).c_str());
-      if (status < 0) {
-        char message[128]{};
-        const int tlsError = client.lastError(message, sizeof(message));
-        Serial.printf("Weather transport: TLS=%d (%s), free_heap=%u largest_block=%u\n",
-                      tlsError, message, ESP.getFreeHeap(),
-                      unsigned(heap_caps_get_largest_free_block(internal)));
-      }
-      http.end();
-      continue;
-    }
-    // Original API fields, filtered and streamed to avoid allocating the whole
-    // response or silently overflowing the old fixed 2048-byte JSON document.
-    JsonDocument filter, doc;
-    filter["current_condition"][0]["temp_C"] = true;
-    filter["current_condition"][0]["weatherCode"] = true;
-    filter["nearest_area"][0]["areaName"][0]["value"] = true;
-    auto result = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
-    http.end();
-    if (result) {
-      Serial.printf("Weather JSON failed: %s\n", result.c_str());
-      continue;
-    }
-    double temp, code;
-    if (!number(doc["current_condition"][0]["temp_C"], temp) ||
-        !number(doc["current_condition"][0]["weatherCode"], code) ||
-        temp < -99 || temp > 99 || code < 0 || code > 999 || code != floor(code)) {
-      Serial.println("Weather response missing valid temperature/code");
-      continue;
-    }
-    WeatherReading value{true, int(lround(temp)), int(code), millis()};
-    xQueueOverwrite(readings, &value);
-    if (cacheAvailable) {
-      const WeatherCache record{time(nullptr), value.temperature, value.code};
-      if (cache.getString("location") != WEATHER_LOCATION) {
-        if (cache.isKey("reading")) cache.remove("reading");
-        cache.putString("location", WEATHER_LOCATION);
-      }
-      cache.putBytes("reading", &record, sizeof(record));
-    }
-    const char *area = doc["nearest_area"][0]["areaName"][0]["value"] | "IP-detected location";
-    Serial.printf("Weather ready: %s, %d C, wttr code %d (%s)\n", area, value.temperature, value.code,
-                  WEATHER_LOCATION[0] ? "configured city" : "automatic public-IP location");
+  const time_t now = time(nullptr);
+  if (!enabled.load() || now < 1704067200) return;
+  if (cacheAvailable && !restored) {
+    restoreWeather(cache, now);
+    restored = true;
   }
+  if (!weatherNetworkReady()) return;
+  // Report actual SRAM contiguity even on boards with a large PSRAM pool.
+  constexpr auto internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  const size_t largestInternal = heap_caps_get_largest_free_block(internal);
+#if CONFIG_IDF_TARGET_ESP32C5
+  const bool externalTls = psramFound() &&
+      heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) >= 40000;
+#else
+  constexpr bool externalTls = false;
+#endif
+  const size_t freeInternal = heap_caps_get_free_size(internal);
+  if (freeInternal < (externalTls ? 16000 : 40000) ||
+      largestInternal < (externalTls ? 4096 : 18000)) {
+    Serial.printf("Weather deferred: free_internal=%u largest_internal=%u\n",
+                  unsigned(freeInternal), unsigned(largestInternal));
+    return;
+  }
+  NetworkClientSecure client;
+  client.setCACertBundle(certBundleStart, certBundleEnd - certBundleStart);
+  client.setTimeout(8000);
+  client.setHandshakeTimeout(8);
+  HTTPClient http;
+  // Same service and JSON format as the original WeatherPlugin. Empty city
+  // uses wttr.in's public-IP location detection, without a separate API.
+  String url = "https://wttr.in/" + encodeLocation(WEATHER_LOCATION) + "?format=j2&lang=en";
+  http.useHTTP10(true); // getStream() then contains plain JSON, not chunk framing
+  http.setReuse(false);
+  http.setConnectTimeout(8000);
+  http.setTimeout(8000);
+  http.setUserAgent("OBEGRAENSAD-Matter/1.1");
+  if (!http.begin(client, url)) return;
+  int status = http.GET();
+  if (status != HTTP_CODE_OK) {
+    Serial.printf("Weather fetch failed: HTTP %d (%s)\n", status, HTTPClient::errorToString(status).c_str());
+    if (status < 0) {
+      char message[128]{};
+      const int tlsError = client.lastError(message, sizeof(message));
+      Serial.printf("Weather transport: TLS=%d (%s), free_heap=%u largest_block=%u\n",
+                    tlsError, message, ESP.getFreeHeap(),
+                    unsigned(heap_caps_get_largest_free_block(internal)));
+    }
+    http.end();
+    return;
+  }
+  // Original API fields, filtered and streamed to avoid allocating the whole
+  // response or silently overflowing the old fixed 2048-byte JSON document.
+  JsonDocument filter, doc;
+  filter["current_condition"][0]["temp_C"] = true;
+  filter["current_condition"][0]["weatherCode"] = true;
+  filter["nearest_area"][0]["areaName"][0]["value"] = true;
+  auto result = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  http.end();
+  if (result) {
+    Serial.printf("Weather JSON failed: %s\n", result.c_str());
+    return;
+  }
+  double temp, code;
+  if (!number(doc["current_condition"][0]["temp_C"], temp) ||
+      !number(doc["current_condition"][0]["weatherCode"], code) ||
+      temp < -99 || temp > 99 || code < 0 || code > 999 || code != floor(code)) {
+    Serial.println("Weather response missing valid temperature/code");
+    return;
+  }
+  WeatherReading value{true, int(lround(temp)), int(code), millis()};
+  xQueueOverwrite(readings, &value);
+  if (cacheAvailable) {
+    const WeatherCache record{time(nullptr), value.temperature, value.code};
+    if (cache.getString("location") != WEATHER_LOCATION) {
+      if (cache.isKey("reading")) cache.remove("reading");
+      cache.putString("location", WEATHER_LOCATION);
+    }
+    cache.putBytes("reading", &record, sizeof(record));
+  }
+  const char *area = doc["nearest_area"][0]["areaName"][0]["value"] | "IP-detected location";
+  Serial.printf("Weather ready: %s, %d C, wttr code %d (%s)\n", area, value.temperature, value.code,
+                WEATHER_LOCATION[0] ? "configured city" : "automatic public-IP location");
 }
+
+static void worker(void *) {
+  fetchWeather();
+  fetching.store(false);
+  vTaskDelete(nullptr);
+}
+
 bool weatherBegin() {
   readings = xQueueCreate(1, sizeof(WeatherReading));
-  requests = xQueueCreate(1, sizeof(uint8_t));
-  return readings && requests && xTaskCreate(worker, "weather", 8192, nullptr, 1, nullptr) == pdPASS;
+  return readings != nullptr;
 }
+
 void weatherRequest() {
-  uint8_t request = 1;
-  xQueueOverwrite(requests, &request);
+  // Keep the 8 KiB TLS worker stack allocated only while a request runs.
+  if (fetching.exchange(true)) return;
+  if (xTaskCreate(worker, "weather", 8192, nullptr, 1, nullptr) != pdPASS) {
+    fetching.store(false);
+    Serial.println("Weather deferred: cannot allocate fetch task");
+  }
 }
 WeatherReading weatherReading() {
   WeatherReading value;

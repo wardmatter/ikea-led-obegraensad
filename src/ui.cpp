@@ -53,8 +53,7 @@ static void pair(Frame &f, int x, int y, unsigned value) {
 void clock(Frame &f, int hour, int minute, bool big) {
   if (!big) { pair(f, 3, 2, hour); pair(f, 3, 8, minute); return; }
   // Original BigClockPlugin: 8x7 digit bitmaps, HH at y=0, MM at y=8.
-  // Hours below ten have no leading zero and sit in the right-hand cell.
-  if (hour >= 10) bitmap(f, 0, 0, original::bigNumbers[hour / 10], 7, 8);
+  bitmap(f, 0, 0, original::bigNumbers[hour / 10], 7, 8);
   bitmap(f, 8, 0, original::bigNumbers[hour % 10], 7, 8);
   bitmap(f, 0, 8, original::bigNumbers[minute / 10], 7, 8);
   bitmap(f, 8, 8, original::bigNumbers[minute % 10], 7, 8);

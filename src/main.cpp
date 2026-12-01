@@ -6,8 +6,8 @@
 #include <app/clusters/time-synchronization-server/DefaultTimeSyncDelegate.h>
 #include <app/clusters/time-synchronization-server/time-synchronization-cluster.h>
 #include <esp_sntp.h>
-#if CONFIG_IDF_TARGET_ESP32C5
 #include <esp_heap_caps.h>
+#if CONFIG_IDF_TARGET_ESP32C5
 #include <mbedtls/platform.h>
 #endif
 #include <platform/CHIPDeviceLayer.h>
@@ -265,6 +265,10 @@ void loop() {
     Serial.printf("Ready: mode=%u on=%u brightness=%u pairing=%u network=%u time=%u free_heap=%u\n",
                   static_cast<unsigned>(state.mode), state.on, state.brightness,
                   pairing.load(), weatherNetworkReady(), time(nullptr) >= 1704067200, ESP.getFreeHeap());
+    constexpr auto internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    Serial.printf("Memory: free_internal=%u min_internal=%u largest_internal=%u free_psram=%u\n",
+                  unsigned(heap_caps_get_free_size(internal)), unsigned(heap_caps_get_minimum_free_size(internal)),
+                  unsigned(heap_caps_get_largest_free_block(internal)), ESP.getFreePsram());
     sendspinStarsDiagnostics();
   }
   LightChange change;
