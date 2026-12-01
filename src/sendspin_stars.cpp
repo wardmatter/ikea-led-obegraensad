@@ -26,10 +26,14 @@
 namespace {
 using namespace sendspin;
 static std::atomic<bool> wanted{false}, busy{false}, streaming{false}, failed{false};
+static std::atomic<uint32_t> lastStreamData{0};
 static std::atomic<uint16_t> loudness{0};
 static std::atomic<uint32_t> levelEvents{0}, beatEvents{0}, peakEvents{0};
 static std::atomic<bool> beatSupported{false};
-static QueueHandle_t events;
+constexpr unsigned spectrumColumns = 16;
+struct SpectrumFrame { uint16_t levels[spectrumColumns]; };
+static QueueHandle_t events, spectrumFrames;
+static std::atomic<bool> hasSpectrum{false};
 struct Event { uint32_t timestamp; uint8_t type; bool downbeat; uint16_t level = 0; };
 static lamp::Starfield sky;
 static portMUX_TYPE codeLock = portMUX_INITIALIZER_UNLOCKED;
@@ -60,16 +64,27 @@ class Visualizer final : public VisualizerRoleListener {
   uint32_t lastPeak = 0;
 public:
   void on_loudness(int64_t time, uint16_t value) override {
+    lastStreamData.store(millis());
     loudness.store(value); ++levelEvents;
     Event event{uint32_t(time / 1000), 2, false, value};
     xQueueSend(events, &event, 0);
   }
   void on_beat(int64_t time, bool downbeat) override {
+    lastStreamData.store(millis());
     ++beatEvents;
     Event event{uint32_t(time / 1000), 1, downbeat};
     xQueueSend(events, &event, 0);
   }
+  void on_spectrum(int64_t, const std::vector<uint16_t> &bins) override {
+    if (bins.size() != spectrumColumns) return;
+    SpectrumFrame frame{};
+    for (unsigned x = 0; x < spectrumColumns; ++x) frame.levels[x] = bins[x];
+    xQueueOverwrite(spectrumFrames, &frame);
+    hasSpectrum.store(true);
+    lastStreamData.store(millis());
+  }
   void on_peak(int64_t time, uint8_t strength) override {
+    lastStreamData.store(millis());
     ++peakEvents;
     // Transients are only a fallback when the server has no musical beat data.
     uint32_t now = uint32_t(time / 1000);
@@ -81,12 +96,14 @@ public:
     bool beats = false;
     for (auto type : stream.types) if (type == VisualizerDataType::BEAT) beats = true;
     beatSupported.store(beats);
+    lastStreamData.store(millis());
     streaming.store(!stream.types.empty());
     Serial.printf("Sendspin stream started, musical_beats=%u free_heap=%u\n", beats, ESP.getFreeHeap());
   }
   void on_visualizer_stream_end() override { streaming.store(false); clear(); }
   void on_visualizer_stream_clear() override { clear(); }
   void clear() {
+    hasSpectrum.store(false);
     loudness.store(0);
     Event event{0, 0, false}; xQueueSend(events, &event, 0);
   }
@@ -145,7 +162,10 @@ void worker(void *) {
         client->set_listener(&listener);
         VisualizerRoleConfig visual;
         visual.support.buffer_capacity = 4096;
-        visual.stream.types = {VisualizerDataType::LOUDNESS, VisualizerDataType::BEAT, VisualizerDataType::PEAK};
+        visual.stream.types = {VisualizerDataType::LOUDNESS, VisualizerDataType::BEAT, VisualizerDataType::PEAK, VisualizerDataType::SPECTRUM};
+        visual.stream.spectrum = VisualizerSpectrumConfig{
+            .n_disp_bins = spectrumColumns, .scale = VisualizerSpectrumScale::MEL,
+            .f_min = 40, .f_max = 16000};
         visual.stream.rate_max = 20;
         client->add_visualizer(std::move(visual)).set_listener(&visualization);
         if (!client->start()) {
@@ -175,8 +195,9 @@ void worker(void *) {
 } // namespace
 bool sendspinStarsBegin() {
   events = xQueueCreate(24, sizeof(Event));
+  spectrumFrames = xQueueCreate(1, sizeof(SpectrumFrame));
   sky = lamp::Starfield(esp_random());
-  return events && xTaskCreate(worker, "stars-owner", 6144, nullptr, 1, nullptr) == pdPASS;
+  return events && spectrumFrames && xTaskCreate(worker, "stars-owner", 6144, nullptr, 1, nullptr) == pdPASS;
 }
 void sendspinStarsEnable(bool enabled) { wanted.store(enabled); }
 bool sendspinStarsBusy() { return busy.load(); }
@@ -198,10 +219,43 @@ void sendspinStarsPoll() {
     else sky.beat(event.timestamp, event.downbeat);
   }
 }
-void sendspinStarsDraw(lamp::Frame &frame, uint32_t now) {
-  sky.draw(frame, now);
-  if (!streaming.load()) {
-    // An idle indicator is separate from stars, which require real music data.
-    lamp::text(frame, failed.load() ? "ERR" : "...", 1, 5);
+bool sendspinStarsPlaying() {
+  return streaming.load() && uint32_t(millis() - lastStreamData.load()) < 3000;
+}
+
+static void drawBars(lamp::Frame &frame, uint32_t now) {
+  static uint8_t heights[spectrumColumns] = {};
+  static uint32_t lastFrame = 0;
+  SpectrumFrame spectrum{};
+  const bool frequencyData = hasSpectrum.load() && xQueuePeek(spectrumFrames, &spectrum, 0) == pdTRUE;
+  const unsigned decay = (uint32_t(now - lastFrame) + 49) / 50;
+  lastFrame = now;
+  for (unsigned x = 0; x < spectrumColumns; ++x) {
+    // A single wide loudness meter is the fallback when the server has no spectrum.
+    uint16_t level = frequencyData ? spectrum.levels[x] : loudness.load();
+    unsigned target = (unsigned(level) * 16 + 32767) / 65535;
+    if (target >= heights[x]) heights[x] = target;
+    else heights[x] -= std::min<unsigned>(decay, heights[x] - target);
+    for (unsigned y = 0; y < heights[x]; ++y)
+      frame.dot(x, 15 - y);
+  }
+}
+
+void sendspinStarsDraw(lamp::Frame &frame, uint32_t now, bool bars) {
+  if (sendspinStarsPlaying()) {
+    if (bars) drawBars(frame, now);
+    else sky.draw(frame, now);
+  } else if (failed.load()) {
+    lamp::text(frame, "ERR", 1, 5);
+  } else {
+    // Monochrome raster of the official Sendspin logomark, compensated for
+    // the portrait panel's taller pixels.
+    constexpr uint16_t logo[] = {
+        0x03f4, 0x07f6, 0x05ca, 0x070a, 0x2566,
+        0x66a4, 0x50f0, 0x53a0, 0x6fe0, 0x2fc0,
+    };
+    for (unsigned y = 0; y < sizeof(logo) / sizeof(logo[0]); ++y)
+      for (unsigned x = 0; x < 16; ++x)
+        if (logo[y] & (1u << (15 - x))) frame.dot(x, y + 3);
   }
 }

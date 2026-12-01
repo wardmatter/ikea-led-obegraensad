@@ -19,6 +19,43 @@ using namespace lamp;
 static LampLight light;
 static Preferences prefs;
 static State state;
+static uint16_t switchEndpoint;
+
+static bool beginSwitch() {
+  namespace feature = esp_matter::cluster::switch_cluster::feature;
+  esp_matter::endpoint::generic_switch::config_t config;
+  config.switch_cluster.feature_flags = feature::momentary_switch::get_id()
+    | feature::momentary_switch_release::get_id()
+    | feature::momentary_switch_long_press::get_id()
+    | feature::momentary_switch_multi_press::get_id();
+  auto *endpoint = esp_matter::endpoint::generic_switch::create(
+      esp_matter::node::get(), &config, 0, nullptr);
+  if (!endpoint) return false;
+  switchEndpoint = esp_matter::endpoint::get_id(endpoint);
+  return true;
+}
+
+static void reportSwitch(intptr_t arg) {
+  namespace events = esp_matter::cluster::switch_cluster::event;
+  namespace sw = chip::app::Clusters::Switch;
+  const auto press = static_cast<Press>(arg);
+  if (press == Press::Down || press == Press::DownAgain ||
+      press == Press::ShortRelease || press == Press::LongRelease) {
+    auto position = esp_matter_uint8(press == Press::Down || press == Press::DownAgain ? 1 : 0);
+    esp_matter::attribute::update(switchEndpoint, sw::Id, sw::Attributes::CurrentPosition::Id, &position);
+  }
+  switch (press) {
+    case Press::Down: events::send_initial_press(switchEndpoint, 1); break;
+    case Press::DownAgain: events::send_multi_press_ongoing(switchEndpoint, 1, 2); break;
+    case Press::ShortRelease: events::send_short_release(switchEndpoint, 1); break;
+    case Press::Long: events::send_long_press(switchEndpoint, 1); break;
+    case Press::LongRelease: events::send_long_release(switchEndpoint, 1); break;
+    case Press::Short: events::send_multi_press_complete(switchEndpoint, 1, 1); break;
+    case Press::Double: events::send_multi_press_complete(switchEndpoint, 1, 2); break;
+    default: break;
+  }
+}
+
 static Button button;
 static QueueHandle_t lightChanges, modeChanges;
 struct LightChange { bool on; uint8_t brightness; };
@@ -133,8 +170,8 @@ void setup() {
     if (event == MATTER_COMMISSIONING_WINDOW_CLOSED) pairing.store(false);
     if (event == MATTER_COMMISSIONING_COMPLETE) pairing.store(false);
   });
-  if (!light.beginWithModes(state, [](Mode mode) { xQueueOverwrite(modeChanges, &mode); })) {
-    Serial.println("Fatal: Matter dimmable-light endpoint creation failed");
+  if (!light.beginWithModes(state, [](Mode mode) { xQueueOverwrite(modeChanges, &mode); }) || !beginSwitch()) {
+    Serial.println("Fatal: Matter endpoint creation failed");
     while (true) delay(1000);
   }
   Serial.println("Matter endpoint initialized; starting network");
@@ -175,15 +212,29 @@ void loop() {
     state.mode = selected;
     markDirty();
   }
-  const bool starsActive = state.on && state.mode == Mode::SendspinStars && !pairing.load();
+  const bool starsActive = state.on && (state.mode == Mode::SendspinStars || state.mode == Mode::SendspinBars) && !pairing.load();
+  static bool wasStarsActive = false;
+  static uint32_t lastStarsUse = 0;
+  if (starsActive) {
+    if (!wasStarsActive || sendspinStarsPlaying()) lastStarsUse = now;
+    if (uint32_t(now - lastStarsUse) >= 600000) {
+      State next = state;
+      next.mode = Mode::SmallClock;
+      applyLocalState(next);
+    }
+  }
+  wasStarsActive = starsActive;
   weatherEnable(!starsActive && !sendspinStarsBusy());
   sendspinStarsEnable(starsActive);
   sendspinStarsPoll();
   Press press = button.update(digitalRead(PIN_BUTTON) == LOW, now);
-  if (press == Press::Long) {
-    showPairing();
-    if (chip::DeviceLayer::PlatformMgr().ScheduleWork(openPairing, 0) != CHIP_NO_ERROR)
-      pairingError.store(true);
+  if (press != Press::None && press != Press::Reset &&
+      chip::DeviceLayer::PlatformMgr().ScheduleWork(reportSwitch, static_cast<intptr_t>(press)) != CHIP_NO_ERROR)
+    Serial.println("Could not report button event to Matter");
+  if (press == Press::Reset) {
+    if (chip::DeviceLayer::PlatformMgr().ScheduleWork(
+        [](intptr_t) { Matter.decommission(); }, 0) != CHIP_NO_ERROR)
+      Serial.println("Could not schedule Matter reset");
   } else if (press == Press::Short && !pairing.load()) {
     State next = state;
     next.next();
@@ -259,12 +310,13 @@ void loop() {
           else scroll(frame, "NO WEATHER   ", now);
           break;
         }
-        case Mode::SendspinStars: {
+        case Mode::SendspinStars:
+        case Mode::SendspinBars: {
           char code[8];
           if (sendspinStarsPairingCode(code)) {
             char message[24]; snprintf(message, sizeof(message), "SENDSPIN %s   ", code);
             scroll(frame, message, now);
-          } else sendspinStarsDraw(frame, now);
+          } else sendspinStarsDraw(frame, now, state.mode == Mode::SendspinBars);
           break;
         }
         case Mode::Moon:

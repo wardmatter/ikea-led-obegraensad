@@ -3,33 +3,53 @@
 #include <cmath>
 
 namespace lamp {
-enum class Mode : uint8_t { BigClock, SmallClock, Weather, Moon, SendspinStars };
-constexpr unsigned MODE_COUNT = 5;
+enum class Mode : uint8_t { BigClock, SmallClock, Weather, Moon, SendspinStars, SendspinBars };
+constexpr unsigned MODE_COUNT = 6;
 struct State {
   Mode mode = Mode::BigClock;
   bool on = true;
   uint8_t brightness = 64;
   void next() {
     if (!on) { on = true; mode = Mode::BigClock; }
-    else if (mode == Mode::SendspinStars) on = false;
+    else if (mode == Mode::SendspinBars) on = false;
     else mode = static_cast<Mode>(static_cast<unsigned>(mode) + 1);
   }
 };
-enum class Press { None, Short, Long };
+enum class Press { None, Down, DownAgain, ShortRelease, Long, LongRelease, Short, Double, Reset };
 class Button {
-  bool raw_ = false, down_ = false, held_ = false;
-  uint32_t changed_ = 0, pressed_ = 0;
+  static constexpr uint32_t doubleClickMs = 300;
+  bool raw_ = false, down_ = false, held_ = false, reset_ = false;
+  uint8_t clicks_ = 0;
+  uint32_t changed_ = 0, pressed_ = 0, released_ = 0;
 public:
   Press update(bool raw, uint32_t now) {
     if (raw != raw_) { raw_ = raw; changed_ = now; }
+    if (!down_ && (clicks_ == 2 ||
+        (clicks_ == 1 && uint32_t((raw_ ? changed_ : now) - released_) >= doubleClickMs))) {
+      auto event = clicks_ == 2 ? Press::Double : Press::Short;
+      clicks_ = 0;
+      return event;
+    }
     if (raw_ != down_ && uint32_t(now - changed_) >= 30) {
       down_ = raw_;
-      if (down_) { pressed_ = now; held_ = false; }
-      else if (!held_) return Press::Short;
+      if (down_) {
+        pressed_ = now;
+        held_ = reset_ = false;
+        return clicks_ ? Press::DownAgain : Press::Down;
+      }
+      if (held_) { clicks_ = 0; return Press::LongRelease; }
+      ++clicks_;
+      released_ = now;
+      return Press::ShortRelease;
     }
-    if (down_ && !held_ && uint32_t(now - pressed_) >= 3000) {
+    if (!down_ || !raw_) return Press::None;
+    if (!held_ && uint32_t(now - pressed_) >= 3000) {
       held_ = true;
       return Press::Long;
+    }
+    if (!reset_ && uint32_t(now - pressed_) >= 10000) {
+      reset_ = true;
+      return Press::Reset;
     }
     return Press::None;
   }

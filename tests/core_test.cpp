@@ -22,7 +22,7 @@ static void originalFrame(const char *name, const Frame &frame) {
 }
 int main(int argc, char **) {
   State state;
-  for (int i = 1; i < 5; ++i) { state.next(); assert(state.on && int(state.mode) == i); }
+  for (unsigned i = 1; i < MODE_COUNT; ++i) { state.next(); assert(state.on && unsigned(state.mode) == i); }
   state.next(); assert(!state.on);
   state.next(); assert(state.on && state.mode == Mode::BigClock);
   // A controller can turn off any mode; the button wakes at Big Clock.
@@ -32,16 +32,34 @@ int main(int argc, char **) {
   assert(button.update(true, 10) == Press::None);
   assert(button.update(false, 20) == Press::None); // contact bounce
   assert(button.update(true, 25) == Press::None);
-  assert(button.update(true, 55) == Press::None);
-  assert(button.update(false, 100) == Press::None);
-  assert(button.update(false, 130) == Press::Short);
-  assert(button.update(true, 200) == Press::None);
-  assert(button.update(true, 230) == Press::None);
-  assert(button.update(true, 3229) == Press::None);
-  assert(button.update(true, 3230) == Press::Long);
-  assert(button.update(true, 7000) == Press::None);
-  assert(button.update(false, 7010) == Press::None);
-  assert(button.update(false, 7040) == Press::None); // release cannot also switch mode
+  assert(button.update(true, 55) == Press::Down);
+  button.update(false, 100);
+  assert(button.update(false, 130) == Press::ShortRelease);
+  assert(button.update(false, 429) == Press::None);
+  assert(button.update(false, 430) == Press::Short);
+
+  button.update(true, 500);
+  assert(button.update(true, 530) == Press::Down);
+  button.update(false, 580);
+  assert(button.update(false, 610) == Press::ShortRelease);
+  button.update(true, 900);
+  assert(button.update(true, 930) == Press::DownAgain);
+  button.update(false, 950);
+  assert(button.update(false, 980) == Press::ShortRelease);
+  assert(button.update(false, 981) == Press::Double);
+
+  button.update(true, 1000);
+  assert(button.update(true, 1030) == Press::Down);
+  assert(button.update(true, 4029) == Press::None);
+  assert(button.update(true, 4030) == Press::Long);
+  assert(button.update(true, 6030) == Press::None);
+  assert(button.update(true, 11029) == Press::None);
+  assert(button.update(true, 11030) == Press::Reset);
+  assert(button.update(true, 11031) == Press::None);
+  button.update(false, 11100);
+  assert(button.update(false, 11130) == Press::LongRelease);
+  assert(button.update(false, 11500) == Press::None);
+
   Button wrap;
   wrap.update(true, UINT32_MAX - 50);
   wrap.update(true, UINT32_MAX - 20);
