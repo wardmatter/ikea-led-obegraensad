@@ -168,6 +168,29 @@ static void applyLocalState(const State &next) {
   if (error == CHIP_NO_ERROR) { state = next; markDirty(); }
   else Serial.println("Could not schedule local state update");
 }
+// A saved time is only a display estimate. Leave the system clock alone so
+// Matter TimeSync and HTTPS never mistake the estimate for synchronized UTC.
+static time_t lastDisplayUtc = 0;
+static int64_t displayAnchorUs = 0;
+static int64_t nextClockSaveUs = 0;
+
+static void rememberDisplayTime(time_t systemUtc) {
+  lastDisplayUtc = systemUtc;
+  displayAnchorUs = esp_timer_get_time();
+  if (displayAnchorUs >= nextClockSaveUs) {
+    constexpr int64_t saveIntervalUs = 3600LL * 1000000;
+    nextClockSaveUs = displayAnchorUs + saveIntervalUs;
+    prefs.putLong64("clock-utc", systemUtc);
+  }
+}
+
+static bool estimatedLocalTime(tm &local) {
+  const int64_t monotonicUs = esp_timer_get_time();
+  if (lastDisplayUtc < 1704067200) return false;
+  const time_t shown = lastDisplayUtc + (monotonicUs - displayAnchorUs) / 1000000;
+  return localtime_r(&shown, &local) != nullptr;
+}
+
 static bool validTime(tm &local, time_t &now) {
   now = time(nullptr);
   return now >= 1704067200 && localtime_r(&now, &local);
@@ -247,6 +270,7 @@ void setup() {
   firmwareUpdateBegin();
   if (chip::DeviceLayer::PlatformMgr().ScheduleWork(readInitialPairing, 0) != CHIP_NO_ERROR)
     pairingError.store(true);
+  lastDisplayUtc = static_cast<time_t>(prefs.getLong64("clock-utc", 0));
   setenv("TZ", TIMEZONE, 1);
   tzset();
   showPairing();
@@ -349,13 +373,14 @@ void loop() {
   }
   tm local{}; time_t utc;
   bool timeReady = validTime(local, utc);
+  if (timeReady) rememberDisplayTime(utc);
   const bool networkReady = weatherNetworkReady();
   static bool hadNetwork = false, fallbackStarted = false, reportedTime = false;
   static uint32_t networkSince = 0;
   if (networkReady && !hadNetwork) networkSince = now;
   // Give the commissioner first chance to set UTC through TimeSync.
   if (networkReady && !pairing.load() && !timeReady && !fallbackStarted &&
-      uint32_t(now - networkSince) >= 60000) {
+      uint32_t(now - networkSince) >= 10000) {
     sntp_set_time_sync_notification_cb([](timeval *) { fallbackTimeReceived.store(true); });
     configTzTime(TIMEZONE, NTP_SERVER, NTP_BACKUP_SERVER, NTP_SECOND_BACKUP_SERVER);
     fallbackStarted = true;
@@ -423,8 +448,12 @@ void loop() {
       switch (state.mode) {
         case Mode::BigClock:
         case Mode::SmallClock:
-          if (timeReady) clock(frame, local.tm_hour, local.tm_min, state.mode == Mode::BigClock);
-          else text(frame, "--", 4, 5);
+          if (timeReady || estimatedLocalTime(local)) {
+            clock(frame, local.tm_hour, local.tm_min, state.mode == Mode::BigClock);
+            if (!timeReady) frame.dot(15, 15); // Estimated time until UTC arrives.
+          } else {
+            text(frame, "SYNC", 0, 5);
+          }
           break;
         case Mode::Weather: {
           WeatherReading value = weatherReading();
