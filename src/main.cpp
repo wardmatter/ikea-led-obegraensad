@@ -181,9 +181,9 @@ static void scroll(Frame &frame, const char *message, uint32_t elapsed, uint32_t
 #if CONFIG_IDF_TARGET_ESP32C5
 static void *c5TlsCalloc(size_t count, size_t size) {
   if (size && count > SIZE_MAX / size) return nullptr;
-  // TLS record buffers are large. Keep smaller crypto allocations internal
-  // and put records in PSRAM, leaving contiguous SRAM for Wi-Fi and Matter.
-  if (count * size >= 8192 && psramFound()) {
+  // Keep TLS allocations, including certificate verification, in PSRAM
+  // so Wi-Fi, Matter, and the Sendspin tasks can share internal SRAM.
+  if (psramFound()) {
     if (auto *buffer = heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))
       return buffer;
   }

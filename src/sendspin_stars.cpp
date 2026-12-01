@@ -162,10 +162,21 @@ void worker(void *) {
     bool enable = wanted.load() && weatherNetworkReady();
     if (enable && !client && !weatherBusy() && (!lastAttempt || uint32_t(millis() - lastAttempt) >= 30000)) {
       lastAttempt = millis();
-      const size_t free = ESP.getFreeHeap();
-      const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-      if (free < 80000 || largest < 40000) {
-        Serial.printf("Sendspin deferred: free_heap=%u largest_block=%u\n", unsigned(free), unsigned(largest));
+      constexpr auto internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+      const size_t free = heap_caps_get_free_size(internal);
+      const size_t largest = heap_caps_get_largest_free_block(internal);
+#if CONFIG_IDF_TARGET_ESP32C5
+      const bool externalBuffers = psramFound() &&
+          heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) >= 40000;
+#else
+      constexpr bool externalBuffers = false;
+#endif
+      // C5 puts the ring and Noise buffers in PSRAM. Its contiguous SRAM
+      // requirement is for task stacks and control data, not the ring.
+      if (free < (externalBuffers ? 42000 : 80000) ||
+          largest < (externalBuffers ? 10000 : 40000)) {
+        Serial.printf("Sendspin deferred: free_internal=%u largest_internal=%u psram_buffers=%u\n",
+                      unsigned(free), unsigned(largest), externalBuffers);
         failed.store(true);
       } else {
         busy.store(true); failed.store(false);

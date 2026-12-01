@@ -95,7 +95,7 @@ static void worker(void *) {
     constexpr bool externalTls = false;
 #endif
     const size_t freeInternal = heap_caps_get_free_size(internal);
-    if (freeInternal < (externalTls ? 24000 : 40000) ||
+    if (freeInternal < (externalTls ? 16000 : 40000) ||
         largestInternal < (externalTls ? 4096 : 18000)) {
       Serial.printf("Weather deferred: free_internal=%u largest_internal=%u\n",
                     unsigned(freeInternal), unsigned(largestInternal));
