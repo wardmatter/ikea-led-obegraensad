@@ -3,11 +3,10 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-    inputs:
-      publish_web_flasher:
-        description: Publish the factory image to GitHub Pages
-        type: boolean
-        default: false
+
+concurrency:
+  group: esp32-c6-firmware-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -32,12 +31,12 @@ jobs:
             .pio/build/esp32-c6/partitions.bin
           if-no-files-found: error
       - uses: actions/upload-pages-artifact@v3
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_web_flasher && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           path: dist
 
   publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_web_flasher && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     permissions:

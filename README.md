@@ -142,12 +142,8 @@ Sensitivity tuning: the user found the first loudness-fill revision (five dots/2
 ## Flash from Chrome
 
 GitHub Actions builds the XIAO ESP32C6 firmware and uploads an
-`esp32-c6-firmware` artifact. To publish the web installer, set
-**Settings → Pages → Source** to **GitHub Actions** on the public fork.
-Then run **ESP32-C6 firmware** from **Actions** on `main` with
-**Publish the factory image to GitHub Pages** enabled.
-
-After that deployment succeeds, open
+`esp32-c6-firmware` artifact. Successful builds on `main` publish the factory image to GitHub Pages.
+The same Launchpad link follows the latest successful deployment. Open
 [ESP Launchpad for OBEGRANSAD](https://espressif.github.io/esp-launchpad/?flashConfigURL=https%3A%2F%2Fwardmatter.github.io%2Fikea-led-obegraensad%2Flaunchpad.toml)
 in desktop Chrome. Plug in the XIAO with a data USB cable, select **Connect**,
 choose its serial port, then pick **OBEGRANSAD** and flash.
