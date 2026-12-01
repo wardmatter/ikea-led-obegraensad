@@ -345,9 +345,11 @@ void loop() {
         [](intptr_t) { Matter.decommission(); }, 0) != CHIP_NO_ERROR)
       Serial.println("Could not schedule Matter reset");
   } else if (press == Press::Short && !pairing.load()) {
-    State next = state;
-    next.next();
-    applyLocalState(next);
+    if (!firmwareUpdateApproveAccess()) {
+      State next = state;
+      next.next();
+      applyLocalState(next);
+    }
   }
   // USB-only diagnostic shortcut for native-client memory and pairing tests.
   // The normal controls remain the button and Matter Mode Select.
@@ -432,6 +434,12 @@ void loop() {
     char sendspinCode[8];
     const bool sendspinPairing = !pairingVisible && sendspinStarsPairingCode(sendspinCode);
     const char *updateMessage = firmwareUpdateMessage();
+    static const char *lastUpdateMessage = nullptr;
+    static uint32_t updateMessageStarted = 0;
+    if (updateMessage != lastUpdateMessage) {
+      updateMessageStarted = now;
+      lastUpdateMessage = updateMessage;
+    }
     displayBrightness((pairingVisible || sendspinPairing || updateMessage) ? 96 : (state.on ? state.brightness : 0));
     constexpr uint32_t pairingScrollMsPerPixel = 220;
     static bool wasSendspinPairing = false;
@@ -439,7 +447,7 @@ void loop() {
     if (sendspinPairing && !wasSendspinPairing) sendspinPairingStarted = now;
     wasSendspinPairing = sendspinPairing;
     if (pairingVisible) scroll(frame, pairingText, now - pairingStarted, pairingScrollMsPerPixel);
-    else if (updateMessage) scroll(frame, updateMessage, now);
+    else if (updateMessage) scroll(frame, updateMessage, now - updateMessageStarted);
     else if (sendspinPairing) {
       char message[24];
       snprintf(message, sizeof(message), "SENDSPIN %s   ", sendspinCode);

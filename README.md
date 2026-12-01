@@ -50,11 +50,13 @@ Once paired, try on/off and brightness. Use **Mode Select** if your controller e
 
 ### Update a C5 over Wi-Fi
 
-Once the C5 is paired and on Wi-Fi, open a USB serial monitor at 115200 baud for the first setup. Type `u` to see the lamp’s update address, username and unique password. Save these details for later. The address uses the lamp’s local IP and port `8080`.
+Once the C5 is paired and on Wi-Fi, find its IP address in your router’s client list. The optional USB console command `u` also prints the update address at 115200 baud.
 
-1. Open the update address from a browser on the same trusted network and sign in as `lamp`.
+1. Open `http://<lamp-ip>:8080/` from a browser on the same network. Select **Request access**, then press the lamp’s external button once when it scrolls **PRESS TO ALLOW UPDATE**. You have one minute to approve. The approved browser gets ten minutes of access.
 2. Choose **Check for update**. The lamp checks the C5 firmware published by this repository’s latest successful GitHub build.
 3. If it finds a different build, choose **Install update**. The lamp downloads it over HTTPS, verifies it, and restarts into the other app slot. Pairings and settings are stored separately. Sendspin pauses during the check and install.
+
+If your lamp still opens a username and password dialog, it is running the previous updater. That firmware needs its existing update key to install the new build over Wi-Fi. The button approval becomes available after installing this build.
 
 The browser panel is for your local network. Keep it off the public internet. The first install needs USB, and subsequent updates use Wi-Fi. The C5 uses its 8 MB flash for two app slots and its separate 8 MB PSRAM for working memory. The C6 still uses USB updates. The C5 firmware occupies about **2.69 MiB of each 3.875 MiB OTA slot**. A live Circles test with Matter and Wi-Fi running left about **25 KiB of internal RAM** free. Sendspin buffers and HTTPS allocations use PSRAM to leave room in internal RAM.
 

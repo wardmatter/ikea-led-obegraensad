@@ -2,7 +2,6 @@
 #include "firmware_update.h"
 
 #if CONFIG_IDF_TARGET_ESP32C5
-#include <Preferences.h>
 #include <WebServer.h>
 #include <atomic>
 #include <cstring>
@@ -20,8 +19,28 @@ namespace {
 constexpr uint16_t updatePort = 8080;
 enum class Job { Idle, Check, Install };
 std::atomic<Job> job{Job::Idle};
-std::atomic<bool> accessReady{false};
-char password[33]{}, csrf[33]{};
+enum class Access { Idle, Pending, Approved };
+std::atomic<Access> accessState{Access::Idle};
+std::atomic<uint32_t> approvalDeadline{0};
+uint32_t sessionDeadline = 0;
+char browserToken[33]{}, csrf[33]{};
+
+bool beforeDeadline(uint32_t deadline) {
+  return int32_t(deadline - millis()) > 0;
+}
+
+void expireAccess() {
+  const auto current = accessState.load();
+  if (current == Access::Pending && !beforeDeadline(approvalDeadline.load())) {
+    auto pending = Access::Pending;
+    accessState.compare_exchange_strong(pending, Access::Idle);
+  } else if (current == Access::Approved && !sessionDeadline) {
+    sessionDeadline = millis() + 10 * 60 * 1000;
+  } else if (current == Access::Approved && !beforeDeadline(sessionDeadline)) {
+    sessionDeadline = 0;
+    accessState.store(Access::Idle);
+  }
+}
 esp_app_desc_t candidate{};
 bool checked = false;
 const char *status = "Check for the latest C5 firmware.";
@@ -53,14 +72,52 @@ bool sameImage(const esp_app_desc_t &first, const esp_app_desc_t &second) {
   return memcmp(first.app_elf_sha256, second.app_elf_sha256, sizeof(first.app_elf_sha256)) == 0;
 }
 
-bool authorized(WebServer &server) {
-  if (server.authenticate("lamp", password)) return true;
-  server.requestAuthentication(DIGEST_AUTH, "OBEGRANSAD firmware update");
-  return false;
+bool sameBrowser(WebServer &server) {
+  const String cookies = "; " + server.header("Cookie") + ";";
+  return browserToken[0] && cookies.indexOf(String("; ota_session=") + browserToken + ";") >= 0;
+}
+
+void redirectHome(WebServer &server) {
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void requestAccess(WebServer &server) {
+  const auto address = stationAddress().toString();
+  if (server.header("Origin") != "http://" + address + ":" + String(updatePort)) {
+    server.send(403, "text/plain", "Open the lamp update page directly.");
+    return;
+  }
+  if (accessState.load() == Access::Idle) {
+    makeSecret(browserToken);
+    makeSecret(csrf);
+    server.sendHeader("Set-Cookie", String("ota_session=") + browserToken +
+                      "; Path=/; HttpOnly; SameSite=Strict");
+    approvalDeadline.store(millis() + 60000);
+    accessState.store(Access::Pending);
+  }
+  redirectHome(server);
 }
 
 void servePage(WebServer &server) {
-  if (!authorized(server)) return;
+  server.sendHeader("Cache-Control", "no-store");
+  server.sendHeader("X-Frame-Options", "DENY");
+  const auto permission = accessState.load();
+  if (permission != Access::Approved || !sameBrowser(server)) {
+    String html = "<!doctype html><html lang=en><meta charset=utf-8>"
+                  "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                  "<title>Lamp update</title><h1>OBEGRANSAD firmware update</h1>";
+    if (permission == Access::Idle) {
+      html += "<p>Request access, then press the lamp button once when the display prompts you.</p>"
+              "<form method=post action=/access><button>Request access</button></form>";
+    } else if (sameBrowser(server)) {
+      html += "<meta http-equiv=refresh content=2><p>Press the lamp button once to approve this browser.</p>";
+    } else {
+      html += "<meta http-equiv=refresh content=5><p>Another browser has requested or been granted access.</p>";
+    }
+    server.send(200, "text/html; charset=utf-8", html);
+    return;
+  }
   const auto current = job.load();
   char runningId[17], latestId[17];
   hex(runningId, esp_app_get_description()->app_elf_sha256, 8);
@@ -99,13 +156,14 @@ void servePage(WebServer &server) {
       form("/install", "Install update");
   }
   html += "</html>";
-  server.sendHeader("Cache-Control", "no-store");
-  server.sendHeader("X-Frame-Options", "DENY");
   server.send(200, "text/html; charset=utf-8", html);
 }
 
 void requestJob(WebServer &server, Job requested) {
-  if (!authorized(server)) return;
+  if (accessState.load() != Access::Approved || !sameBrowser(server)) {
+    server.send(403, "text/plain", "Request access on the lamp update page first.");
+    return;
+  }
   if (!server.hasArg("token") || server.arg("token") != csrf) {
     server.send(403, "text/plain", "Invalid update request");
     return;
@@ -201,27 +259,6 @@ void runJob(Job requested) {
 
 void worker(void *) {
   while (!weatherNetworkReady()) vTaskDelay(pdMS_TO_TICKS(100));
-  Preferences prefs;
-  if (!prefs.begin("c5-ota", false)) {
-    Serial.println("Could not open OTA credential storage");
-    vTaskDelete(nullptr);
-    return;
-  }
-  const String stored = prefs.getString("password", "");
-  if (stored.length() == 32) {
-    memcpy(password, stored.c_str(), sizeof(password));
-  } else {
-    makeSecret(password);
-    if (prefs.putString("password", password) != 32) {
-      Serial.println("Could not save OTA password");
-      vTaskDelete(nullptr);
-      return;
-    }
-  }
-  prefs.end();
-  makeSecret(csrf);
-  accessReady.store(true);
-
   for (;;) {
     const IPAddress address = stationAddress();
     if (address == IPAddress()) {
@@ -229,12 +266,18 @@ void worker(void *) {
       continue;
     }
     WebServer server(address, updatePort);
+    const char *headers[] = {"Cookie", "Origin"};
+    server.collectHeaders(headers, 2);
+    accessState.store(Access::Idle);
+    sessionDeadline = 0;
+    server.on("/access", HTTP_POST, [&] { requestAccess(server); });
     server.on("/", HTTP_GET, [&] { servePage(server); });
     server.on("/check", HTTP_POST, [&] { requestJob(server, Job::Check); });
     server.on("/install", HTTP_POST, [&] { requestJob(server, Job::Install); });
     server.begin();
     firmwareUpdatePrintAccess();
     while (stationAddress() == address) {
+      expireAccess();
       server.handleClient();
       const auto requested = job.load();
       if (requested != Job::Idle) runJob(requested);
@@ -255,18 +298,25 @@ const char *firmwareUpdateMessage() {
   switch (job.load()) {
     case Job::Check: return "CHECKING UPDATE   ";
     case Job::Install: return "UPDATING   ";
-    default: return nullptr;
+    default:
+      return accessState.load() == Access::Pending && beforeDeadline(approvalDeadline.load())
+          ? "PRESS TO ALLOW UPDATE   " : nullptr;
   }
+}
+
+bool firmwareUpdateApproveAccess() {
+  if (!beforeDeadline(approvalDeadline.load())) return false;
+  auto pending = Access::Pending;
+  return accessState.compare_exchange_strong(pending, Access::Approved);
 }
 
 void firmwareUpdatePrintAccess() {
   const auto address = stationAddress();
-  if (!accessReady.load() || address == IPAddress()) {
+  if (address == IPAddress()) {
     Serial.println("OTA panel is waiting for Wi-Fi");
     return;
   }
-  Serial.printf("C5 update panel: http://%s:%u/  user=lamp  password=%s\n",
-                address.toString().c_str(), updatePort, password);
+  Serial.printf("C5 update panel: http://%s:%u/\n", address.toString().c_str(), updatePort);
 }
 
 void firmwareUpdatePoll() {
@@ -287,5 +337,6 @@ void firmwareUpdateBegin() {}
 bool firmwareUpdateBusy() { return false; }
 const char *firmwareUpdateMessage() { return nullptr; }
 void firmwareUpdatePrintAccess() {}
+bool firmwareUpdateApproveAccess() { return false; }
 void firmwareUpdatePoll() {}
 #endif
