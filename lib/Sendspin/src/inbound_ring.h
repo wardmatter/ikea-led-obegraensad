@@ -113,12 +113,15 @@ static constexpr uint32_t INBOUND_LIST_END = UINT32_MAX;
 /// nonce behind, so the connection could not continue past it); the protocol task's own acquires
 /// for a codec header or a marker wait the same bound. An acquire waits only while the protocol
 /// task is behind on taking items or ring-order reclamation holds space behind the oldest held item
-/// (see derive_inbound_ring_bytes()). Sized at the bottom of the 100-200 ms stall budget the
-/// library's threads are held to: longer than a tick running a Noise handshake's DH operations
-/// (tens of milliseconds on an ESP32), so a busy task does not cost a connection, and short enough
-/// that a stalled one costs the connection rather than a parked transport, which on ESP is the
-/// httpd task every inbound session shares.
-static constexpr uint32_t INBOUND_ACQUIRE_TIMEOUT_MS = 100;
+/// (see derive_inbound_ring_bytes()). Sized at the top of the 100-200 ms stall budget the
+/// library's threads are held to. It must outlast the longest audio chunk a server may send (150
+/// ms, roles/player/v1.md "Server Audio Send Constraints"): after a stream/clear with
+/// from_timestamp, the refill can fill the ring behind the kept chunks, and room then comes back
+/// one kept chunk at a time as the sync task decodes it. It is also longer than a tick running a
+/// Noise handshake's DH operations (tens of milliseconds on an ESP32), so a busy task does not cost
+/// a connection, and short enough that a stalled one costs the connection rather than a parked
+/// transport, which on ESP is the httpd task every inbound session shares.
+static constexpr uint32_t INBOUND_ACQUIRE_TIMEOUT_MS = 200;
 
 /// The largest WebSocket message a conforming peer sends: one Noise transport frame, plaintext
 /// plus the AEAD tag. Larger messages are fragmented inside the Noise transport (messaging.md
@@ -194,7 +197,7 @@ struct InboundItemHeader {
     /// Non-zero once InboundRing::charge() assigned the item to `holder`; never cleared.
     uint8_t holder_set;
     /// Consumer-defined: the player's stream ordinal on a codec header item, the visualizer's
-    /// boundary sequence on a frame, the artwork channel (or, on a marker, the channel mask) on
+    /// lifecycle ordinal on a frame, the artwork channel (or, on a marker, the channel mask) on
     /// an artwork item, 0 on every other item.
     uint16_t serial;
 };
@@ -339,11 +342,6 @@ public:
     /// @return false when the storage cannot be allocated or the size is refused.
     bool create(size_t storage_bytes, MemoryLocation location,
                 size_t largest_message_bytes = INBOUND_MAX_MESSAGE_BYTES);
-
-    /// @brief Whether create() succeeded
-    bool is_created() const {
-        return this->ring_.is_created();
-    }
 
     /// @brief The longest received message a transport writes into a ring item:
     /// max_item_message_bytes() capped at INBOUND_MAX_MESSAGE_BYTES, since a conforming peer's
@@ -521,10 +519,11 @@ private:
  * thread, take()); recall()
  * may run on the protocol task, or on any thread once the consumer is joined.
  *
- * mutex_ guards head_, tail_ and every next link and charge of a linked item, and the return
- * count of a LOCAL item charged to this list's holder (InboundRing::return_item()). It is a leaf:
- * nothing is called under it, and the ring's lock is taken only after it is released (recall()
- * detaches the chain first, then returns the items).
+ * mutex_ guards head_, tail_, cut_since_take_, last_cut_ and every next link and charge of a linked
+ * item, and the return count of a LOCAL item charged to this list's holder
+ * (InboundRing::return_item()). It is a leaf: nothing is called under it but discard_from()'s
+ * predicate, which only reads its item, and the ring's lock is taken only after it is released
+ * (recall() and discard_from() detach their chain first, then return the items).
  */
 class InboundItemList {
 public:
@@ -587,7 +586,7 @@ public:
     /// only.
     /// @return The bits among `bits` that were set; 0 on timeout.
     uint32_t take_signals(uint32_t bits, uint32_t timeout_ms) {
-        return this->flags_.wait(bits, false, true, timeout_ms) & bits;
+        return this->flags_.wait(bits, true, timeout_ms) & bits;
     }
 
     /// @brief Clears every bit. Before the consumer thread starts, while the list is empty.
@@ -604,6 +603,22 @@ public:
     /// @brief Releases the quota charge of every item not yet taken, leaving each linked for the
     /// consumer to take and return. Protocol task.
     void release_charges();
+
+    /// @brief Unlinks every item not yet taken for which `at_or_after(item, cut)` holds and
+    /// returns each through InboundRing::return_item(), oldest first, releasing its charge; the
+    /// rest stay linked in order. Lowers cut_since_take() to `cut`. Protocol task.
+    /// @param at_or_after Called under mutex_: it may only read the item, taking no lock and
+    ///        making no call into the list.
+    /// @return The number of items returned.
+    size_t discard_from(int64_t cut, bool (*at_or_after)(void* item, int64_t cut));
+
+    /// @brief The earliest cut a discard_from() made since the consumer's latest take, or
+    /// INT64_MAX: the item that take returned was listed before each such cut, so the consumer
+    /// judges it against this as discard_from() judged the listed ones. Consumer only.
+    int64_t cut_since_take() const;
+
+    /// @brief The cut the latest discard_from() made, or INT64_MAX before any. Consumer only.
+    int64_t last_cut() const;
 
     /// @brief Whether no item is linked. Any thread.
     bool is_empty() const {
@@ -636,6 +651,12 @@ private:
     /// Written once by create(), before the producer and consumer run.
     InboundRing* ring_{nullptr};
     uint8_t* storage_{nullptr};
+
+    // 64-bit fields
+    /// See cut_since_take(). Lowered by discard_from() and reset by each take, under mutex_.
+    int64_t cut_since_take_{INT64_MAX};
+    /// See last_cut(). Written by discard_from(), under mutex_.
+    int64_t last_cut_{INT64_MAX};
 
     // 8-bit fields
     /// The holder create() registered the list for. Written once by create().
@@ -748,20 +769,24 @@ public:
     /// predates the boundary. A no-op outside a run.
     void release_charges();
 
+    /// @brief InboundItemList::discard_from() on the consumer's list, for a stream/clear with
+    /// from_timestamp. Protocol task, the thread that hands items over, so every item judged
+    /// predates the clear. A no-op outside a run.
+    /// @return The number of items returned.
+    size_t discard_from(int64_t cut, bool (*at_or_after)(void* item, int64_t cut));
+
+private:
     /// @brief Why a message was dropped instead of handed over, which picks note_drop()'s warning
     enum class DropReason : uint8_t {
         OVER_QUOTA,  ///< hand(): the holder is over its quota
         TOO_LONG,    ///< hand_message(): longer than the ring's largest item
         NO_ROOM,     ///< hand_message(): no ring space for the copy
-        TOO_SHORT,   ///< The role's handler: too short for the holder's message header
     };
 
     /// @brief Counts a drop in the throttled run (InboundDropLog), logging `reason`'s warning
-    /// when the drop starts one. Protocol task: the hand-overs, and a role handler dropping a
-    /// malformed message. A no-op outside a run.
+    /// when the drop starts one. Protocol task: the hand-overs. A no-op outside a run.
     void note_drop(DropReason reason);
 
-private:
     /// @brief Fills `item`'s consumer fields, stamps it with `generation`, charges it to the
     /// holder's quota and appends it. Over quota the item is returned to the ring with a
     /// throttled warning: the server overran the buffer_capacity the role advertises, which the
@@ -860,8 +885,12 @@ public:
     /// The protocol tick consumes a pending message in its receive step, so the wait can cover the
     /// rest of a tick under way: its ring pass of up to MAX_ITEMS_PER_TICK items
     /// (SendspinClient::protocol_tick()), more than one of which may wait, and the steps after it.
-    /// Most items hand over in microseconds; what waits is the Noise DH operations of a handshake
-    /// message and the INBOUND_ACQUIRE_TIMEOUT_MS waits for ring space a message can make. A
+    /// An item costs its decrypt (over 10 ms for a large audio chunk on a slow chip) and its
+    /// handover; what waits is the Noise DH operations of a handshake message and the
+    /// INBOUND_ACQUIRE_TIMEOUT_MS waits for ring space a message can make. During a burst the pass
+    /// also ends where the protocol task's YieldPacer would sleep, so the wait then covers one
+    /// paced portion of the ring and the sleep after it (at most YIELD_WINDOW_LENGTH_US +
+    /// YIELD_MAX_UNIT_US, plus up to a tick of rounding), which counts against the bound too. A
     /// stream/start makes the most, two (the player's codec header and the artwork role's
     /// RECONFIGURE marker, 200 ms). An artwork announce, cancel, stream/end or a stream/clear
     /// makes one, as does an image part dropped over the artwork quota (the DISCARD marker in its
@@ -1092,7 +1121,11 @@ struct InboundMessage {
 /// arenas), plus the AEAD tag. A longer one still arrives, through the connection's fallback
 /// buffer (see InboundRing::max_message_bytes()).
 static constexpr size_t INBOUND_JSON_MESSAGE_BYTES =
+#ifdef SENDSPIN_RESIDENT_JSON_BYTES
+    SENDSPIN_RESIDENT_JSON_BYTES + AEAD_TAG_SIZE;
+#else
     MAX_PRE_ADMISSION_REASSEMBLED_MESSAGE_BYTES + AEAD_TAG_SIZE;
+#endif
 
 /// @brief The longest message a role that holds ring items can be sent, from the buffer_capacity
 /// it advertises: the server sends no message longer than that, since it counts each whole
@@ -1169,12 +1202,8 @@ static constexpr size_t INBOUND_MIN_AUDIO_FRAME_BYTES = 160;
 /// Frames per second at INBOUND_MIN_AUDIO_FRAME_BYTES: one every 20 ms, Opus's default frame.
 static constexpr size_t INBOUND_MIN_AUDIO_FRAMES_PER_SECOND = 50;
 
-/// The lowest audio rate the library budgets for, in encoded bytes per second (64 kbit/s).
-static constexpr size_t MIN_ADVERTISED_AUDIO_BYTES_PER_SECOND =
-    INBOUND_MIN_AUDIO_FRAME_BYTES * INBOUND_MIN_AUDIO_FRAMES_PER_SECOND;
-
-/// Ring storage per second of audio at MIN_ADVERTISED_AUDIO_BYTES_PER_SECOND: each frame stored
-/// as one item with its chunk header and the stored overhead.
+/// Ring storage per second of INBOUND_MIN_AUDIO_FRAMES_PER_SECOND frames of
+/// INBOUND_MIN_AUDIO_FRAME_BYTES, each stored as one item with its chunk header and overhead.
 static constexpr size_t INBOUND_MIN_AUDIO_STORED_BYTES_PER_SECOND =
     (INBOUND_MIN_AUDIO_FRAME_BYTES + INBOUND_AUDIO_CHUNK_HEADER_BYTES +
      INBOUND_ITEM_STORED_OVERHEAD_BYTES) *
@@ -1267,7 +1296,7 @@ struct InboundRingBudget {
     size_t artwork_hold_bytes{0};
     /// SendspinClientConfig::time_burst_size: server/time replies per burst.
     size_t time_burst_size{SendspinClientConfig::DEFAULT_BURST_SIZE};
-    /// SendspinClientConfig::time_burst_interval_ms: milliseconds between bursts.
+    /// SendspinClientConfig::time_burst_interval_ms: milliseconds between burst starts.
     int64_t time_burst_interval_ms{SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS};
     /// The longest message the enabled roles need in one ring item
     /// (inbound_largest_message_bytes()), which sets the ring's floor and its pass-through
@@ -1336,8 +1365,8 @@ static constexpr size_t inbound_hold_seconds(size_t held_bytes, size_t stored_by
  * configuration bounds.
  *
  * With the default configuration (a 1,000,000-byte player quota, no visualizer or artwork) this
- * is 1,000,000 + 111,552 held pass-through bytes (87 s at 1,024 B/s, plus 9 bursts of 8 time
- * replies at 312 stored bytes) + 131,152 for two maximal messages = 1,242,704 bytes, against
+ * is 1,000,000 + 116,544 held pass-through bytes (87 s at 1,024 B/s, plus 11 bursts of 8 time
+ * replies at 312 stored bytes) + 131,152 for two maximal messages = 1,247,696 bytes, against
  * separate buffers of 1,000,000 bytes of encoded audio plus one maximal payload buffer per open
  * connection (1,065,535 bytes with one connection).
  */
@@ -1347,9 +1376,11 @@ static constexpr size_t derive_inbound_ring_bytes(const InboundRingBudget& budge
     const size_t hold_seconds = std::max(
         player_hold_seconds, inbound_hold_seconds(budget.visualizer_hold_bytes,
                                                   budget.visualizer_stored_bytes_per_second));
+    // The bursts that start inside the window, plus the one before it, whose replies can still
+    // land inside (a reply later than its message's wait is beyond this budget).
     const size_t bursts =
         hold_seconds > 0 && budget.time_burst_interval_ms > 0
-            ? hold_seconds * 1000 / static_cast<size_t>(budget.time_burst_interval_ms) + 1
+            ? hold_seconds * 1000 / static_cast<size_t>(budget.time_burst_interval_ms) + 2
             : 0;
     const size_t held_passthrough =
         hold_seconds * INBOUND_STATE_BYTES_PER_SECOND +

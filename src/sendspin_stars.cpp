@@ -30,11 +30,30 @@ static std::atomic<uint32_t> lastStreamData{0};
 static std::atomic<uint16_t> loudness{0};
 static std::atomic<uint32_t> levelEvents{0}, beatEvents{0}, peakEvents{0};
 static std::atomic<bool> beatSupported{false};
-constexpr unsigned spectrumColumns = 16;
-struct SpectrumFrame { uint16_t levels[spectrumColumns]; };
-static QueueHandle_t events, spectrumFrames;
-static std::atomic<bool> hasSpectrum{false};
-struct Event { uint32_t timestamp; uint8_t type; bool downbeat; uint16_t level = 0; };
+static QueueHandle_t events;
+// Each heavy hit launches a front whose brightness decays as it travels.
+constexpr uint32_t rippleSpacingMs = 100;
+constexpr uint32_t rippleLifetimeMs = 750;
+static std::atomic<uint8_t> sensitivity{SENDSPIN_DEFAULT_SENSITIVITY};
+constexpr unsigned rippleCapacity = rippleLifetimeMs / rippleSpacingMs + 1;
+static uint32_t rippleStarts[rippleCapacity] = {};
+static unsigned rippleCount = 0;
+static uint16_t rippleLoudnessBaseline = 0;
+
+static void retireRipples(uint32_t now) {
+  while (rippleCount && uint32_t(now - rippleStarts[0]) >= rippleLifetimeMs) {
+    --rippleCount;
+    for (unsigned i = 0; i < rippleCount; ++i) rippleStarts[i] = rippleStarts[i + 1];
+  }
+}
+
+static void startRipple(uint32_t now) {
+  if (rippleCount && int32_t(now - rippleStarts[rippleCount - 1]) < int32_t(rippleSpacingMs)) return;
+  retireRipples(now);
+  if (rippleCount < rippleCapacity) rippleStarts[rippleCount++] = now;
+}
+enum class EventType : uint8_t { Clear, Beat, Loudness, Ripple };
+struct Event { uint32_t timestamp; EventType type; bool downbeat; uint16_t level = 0; };
 static lamp::Starfield sky;
 static portMUX_TYPE codeLock = portMUX_INITIALIZER_UNLOCKED;
 static char pairingCode[8] = {};
@@ -66,30 +85,34 @@ public:
   void on_loudness(int64_t time, uint16_t value) override {
     lastStreamData.store(millis());
     loudness.store(value); ++levelEvents;
-    Event event{uint32_t(time / 1000), 2, false, value};
+    Event event{uint32_t(time / 1000), EventType::Loudness, false, value};
     xQueueSend(events, &event, 0);
   }
   void on_beat(int64_t time, bool downbeat) override {
     lastStreamData.store(millis());
     ++beatEvents;
-    Event event{uint32_t(time / 1000), 1, downbeat};
+    const unsigned level = sensitivity.load();
+    const bool heavy = downbeat || level == 9 || loudness.load() >= 56000 - 4000 * level;
+    Event event{uint32_t(time / 1000), EventType::Beat, downbeat, uint16_t(heavy)};
     xQueueSend(events, &event, 0);
-  }
-  void on_spectrum(int64_t, const std::vector<uint16_t> &bins) override {
-    if (bins.size() != spectrumColumns) return;
-    SpectrumFrame frame{};
-    for (unsigned x = 0; x < spectrumColumns; ++x) frame.levels[x] = bins[x];
-    xQueueOverwrite(spectrumFrames, &frame);
-    hasSpectrum.store(true);
-    lastStreamData.store(millis());
   }
   void on_peak(int64_t time, uint8_t strength) override {
     lastStreamData.store(millis());
     ++peakEvents;
     // Transients are only a fallback when the server has no musical beat data.
     uint32_t now = uint32_t(time / 1000);
-    if (!beatSupported.load() && strength >= 16 && uint32_t(now - lastPeak) >= 180) {
-      lastPeak = now; on_beat(time, false);
+    const unsigned level = sensitivity.load();
+    if (!beatSupported.load() && strength >= 24 - 2 * level && uint32_t(now - lastPeak) >= 180) {
+      lastPeak = now;
+      ++beatEvents;
+      Event event{now, EventType::Beat, false, uint16_t(strength >= 32 - 2 * level)};
+      xQueueSend(events, &event, 0);
+    }
+    // High sensitivity can use weak attacks even when they are below the
+    // Stars threshold or the server also advertises musical beats.
+    if (level >= 7 && strength >= 30 - 3 * level) {
+      Event event{now, EventType::Ripple, false, 1};
+      xQueueSend(events, &event, 0);
     }
   }
   void on_visualizer_stream_start(const ServerVisualizerStreamObject &stream) override {
@@ -103,9 +126,8 @@ public:
   void on_visualizer_stream_end() override { streaming.store(false); clear(); }
   void on_visualizer_stream_clear() override { clear(); }
   void clear() {
-    hasSpectrum.store(false);
     loudness.store(0);
-    Event event{0, 0, false}; xQueueSend(events, &event, 0);
+    Event event{0, EventType::Clear, false}; xQueueSend(events, &event, 0);
   }
 };
 class Listener final : public SendspinClientListener {
@@ -113,7 +135,10 @@ public:
   void on_pairing_code(std::string_view code, SendspinPairingCodeFormat format) override {
     if (format != SendspinPairingCodeFormat::DIGITS || code.size() != 6) return;
     portENTER_CRITICAL(&codeLock);
-    memcpy(pairingCode, code.data(), 6); pairingCode[6] = 0;
+    memcpy(pairingCode, code.data(), 3);
+    pairingCode[3] = '-';
+    memcpy(pairingCode + 4, code.data() + 3, 3);
+    pairingCode[7] = 0;
     portEXIT_CRITICAL(&codeLock);
     Serial.printf("Sendspin pairing code: %.*s-%.*s (separate from Matter)\n", 3, code.data(), 3, code.data()+3);
   }
@@ -162,10 +187,7 @@ void worker(void *) {
         client->set_listener(&listener);
         VisualizerRoleConfig visual;
         visual.support.buffer_capacity = 4096;
-        visual.stream.types = {VisualizerDataType::LOUDNESS, VisualizerDataType::BEAT, VisualizerDataType::PEAK, VisualizerDataType::SPECTRUM};
-        visual.stream.spectrum = VisualizerSpectrumConfig{
-            .n_disp_bins = spectrumColumns, .scale = VisualizerSpectrumScale::MEL,
-            .f_min = 40, .f_max = 16000};
+        visual.stream.types = {VisualizerDataType::LOUDNESS, VisualizerDataType::BEAT, VisualizerDataType::PEAK};
         visual.stream.rate_max = 20;
         client->add_visualizer(std::move(visual)).set_listener(&visualization);
         if (!client->start()) {
@@ -195,9 +217,13 @@ void worker(void *) {
 } // namespace
 bool sendspinStarsBegin() {
   events = xQueueCreate(24, sizeof(Event));
-  spectrumFrames = xQueueCreate(1, sizeof(SpectrumFrame));
   sky = lamp::Starfield(esp_random());
-  return events && spectrumFrames && xTaskCreate(worker, "stars-owner", 6144, nullptr, 1, nullptr) == pdPASS;
+  return events && xTaskCreate(worker, "stars-owner", 6144, nullptr, 1, nullptr) == pdPASS;
+}
+bool sendspinSetSensitivity(uint8_t level) {
+  if (level >= SENDSPIN_SENSITIVITY_LEVELS) return false;
+  sensitivity.store(level);
+  return true;
 }
 void sendspinStarsEnable(bool enabled) { wanted.store(enabled); }
 bool sendspinStarsBusy() { return busy.load(); }
@@ -210,69 +236,74 @@ bool sendspinStarsPairingCode(char (&out)[8]) {
   portENTER_CRITICAL(&codeLock); memcpy(out, pairingCode, 8); portEXIT_CRITICAL(&codeLock);
   return out[0] != 0;
 }
-static void updateTerrain(uint32_t now);
-
 void sendspinStarsPoll() {
-  updateTerrain(millis());
   sky.setLoudness(loudness.load());
   Event event;
   while (xQueueReceive(events, &event, 0) == pdTRUE) {
-    if (event.type == 0) sky.clear();
-    else if (event.type == 2) sky.sample(event.timestamp, event.level);
-    else sky.beat(event.timestamp, event.downbeat);
+    if (event.type == EventType::Clear) {
+      sky.clear();
+      rippleCount = 0;
+      rippleLoudnessBaseline = 0;
+      continue;
+    }
+
+    bool launch = event.level != 0;
+    if (event.type == EventType::Loudness) {
+      sky.sample(event.timestamp, event.level);
+      const unsigned level = sensitivity.load();
+      const unsigned gap = level == 9 ? 550 : 700;
+      const bool quietGap = !rippleCount ||
+          int32_t(event.timestamp - rippleStarts[rippleCount - 1]) >= int32_t(gap);
+      const bool rising = int(event.level) - int(rippleLoudnessBaseline) >= 7200 - 700 * int(level);
+      launch = level >= 7 && event.level >= 1024 && (rising || quietGap);
+      rippleLoudnessBaseline = (unsigned(rippleLoudnessBaseline) * 7 + event.level) / 8;
+    } else if (event.type == EventType::Beat) {
+      sky.beat(event.timestamp, event.downbeat);
+    }
+
+    const uint32_t now = millis();
+    // Preserve the time that Sendspin mapped onto the device clock.
+    const int32_t age = int32_t(now - event.timestamp);
+    if (launch && age <= 200)
+      startRipple(age < 0 ? now : event.timestamp);
   }
 }
 bool sendspinStarsPlaying() {
   return streaming.load() && uint32_t(millis() - lastStreamData.load()) < 3000;
 }
 
-static uint8_t terrain[5][8] = {};
-static uint32_t terrainUpdated = 0;
-static unsigned terrainRows = 0;
-
-static void updateTerrain(uint32_t now) {
-  if (!sendspinStarsPlaying()) {
-    terrainRows = 0;
-    return;
+static void drawCircles(lamp::Frame &frame, uint32_t now) {
+  retireRipples(now);
+  int innerSquared[rippleCapacity], outerSquared[rippleCapacity];
+  uint8_t levels[rippleCapacity];
+  for (unsigned i = 0; i < rippleCount; ++i) {
+    // Begin with the center four pixels and move past the far corners.
+    const uint32_t age = now - rippleStarts[i];
+    const int radius = 16 + int(age * 222 / rippleLifetimeMs);
+    const int inner = std::max(0, radius - 30);
+    innerSquared[i] = inner * inner;
+    outerSquared[i] = radius * radius;
+    levels[i] = uint8_t((rippleLifetimeMs - age) * 255 / rippleLifetimeMs);
   }
-  if (terrainRows && uint32_t(now - terrainUpdated) < 100) return;
-  terrainUpdated = now;
-  SpectrumFrame spectrum{};
-  const bool frequencyData = hasSpectrum.load() && xQueuePeek(spectrumFrames, &spectrum, 0) == pdTRUE;
-  memmove(terrain[1], terrain[0], sizeof(terrain) - sizeof(terrain[0]));
-  const unsigned level = loudness.load();
-  for (unsigned band = 0; band < 8; ++band) {
-    const unsigned amplitude = frequencyData
-        ? (unsigned(spectrum.levels[2 * band]) + spectrum.levels[2 * band + 1]) / 2
-        : level;
-    terrain[0][band] = (amplitude * 7 + 32767) / 65535;
-  }
-  if (terrainRows < 5) ++terrainRows;
-}
-
-static void drawTerrain(lamp::Frame &frame) {
-  // View a square ground plane from above one corner. Both grid axes
-  // retreat from the camera, and perspective compresses the far corner.
-  for (int distance = 15; distance >= 0; --distance) {
-    for (unsigned row = 0; row < terrainRows; ++row) {
-      for (unsigned band = 0; band < 8; ++band) {
-        const int frequency = 7 - int(band);
-        const int history = 2 * int(row);
-        const int depth = frequency + history;
-        if (depth != distance) continue;
-        const float perspective = 18.0f / (18.0f + depth);
-        const float lift = terrain[row][band] * 1.15f;
-        const int x = lroundf(7.5f + (frequency - history) * 1.30f * perspective);
-        const int y = lroundf(15.0f - (depth * 0.87f + lift) * perspective);
-        frame.dot(x, y, uint8_t(244 - depth * 9));
+  for (int y = 0; y < 16; ++y) {
+    for (int x = 0; x < 16; ++x) {
+      // Match the actual 36:52 panel proportions.
+      const int dx = (2 * x - 15) * 9;
+      const int dy = (2 * y - 15) * 13;
+      const int distanceSquared = dx * dx + dy * dy;
+      uint8_t brightness = 0;
+      for (unsigned i = 0; i < rippleCount; ++i) {
+        if (distanceSquared >= innerSquared[i] && distanceSquared <= outerSquared[i])
+          brightness = std::max(brightness, levels[i]);
       }
+      if (brightness) frame.dot(x, y, brightness);
     }
   }
 }
 
-void sendspinStarsDraw(lamp::Frame &frame, uint32_t now, bool terrainMode) {
+void sendspinStarsDraw(lamp::Frame &frame, uint32_t now, bool circles) {
   if (sendspinStarsPlaying()) {
-    if (terrainMode) drawTerrain(frame);
+    if (circles) drawCircles(frame, millis());
     else sky.draw(frame, now);
   } else if (failed.load()) {
     lamp::text(frame, "ERR", 1, 5);

@@ -61,6 +61,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cinttypes>
 #include <optional>
 #include <string>
 #include <utility>
@@ -209,13 +210,38 @@ struct HighPerformanceRequests {
     uint32_t releases{0};
 };
 
-/// @brief Whether `role` is in `mask`, logging the teardown once per role rather than once per
-/// call site.
-[[maybe_unused]] bool role_removed(uint16_t mask, SendspinRole role) {
-    if ((mask & role_mask_bit(role)) == 0) {
+/// @brief Whether `type` is the *_CLEARED event `role`'s cleanup() queues
+[[maybe_unused]] constexpr bool is_cleared_event_of(InboxEventType type, SendspinRole role) {
+    switch (role) {
+        case SendspinRole::PLAYER:
+            return type == InboxEventType::PLAYER_CLEARED;
+        case SendspinRole::CONTROLLER:
+            return type == InboxEventType::CONTROLLER_CLEARED;
+        case SendspinRole::METADATA:
+            return type == InboxEventType::METADATA_CLEARED;
+        case SendspinRole::ARTWORK:
+            return type == InboxEventType::ARTWORK_CLEARED;
+        case SendspinRole::VISUALIZER:
+            return type == InboxEventType::VISUALIZER_CLEARED;
+        case SendspinRole::COLOR:
+            return type == InboxEventType::COLOR_CLEARED;
+        case SendspinRole::SOURCE:
+            return type == InboxEventType::SOURCE_CLEARED;
+        case SendspinRole::COUNT:
+            break;
+    }
+    return false;
+}
+
+/// @brief Whether `event`, a stream event of `impl`'s role, carries the role's current teardown
+/// generation (logged as `what` when not), catching the role up on that teardown when it does
+template <typename RoleImpl>
+bool take_stream_event(RoleImpl& impl, const InboxEvent& event, const char* what) {
+    if (!event_is_current(event.epoch, impl.cleanup_generation.load(std::memory_order_acquire), TAG,
+                          what)) {
         return false;
     }
-    SS_LOGI(TAG, "Role %s left its connection: stopping the role", to_cstr(role));
+    catch_up_teardown(impl, event.epoch);
     return true;
 }
 
@@ -235,6 +261,24 @@ GroupState group_state_of(const GroupUpdatePayload& group) {
     return {.playback_state = group.playback_state,
             .group_id = optional_view(group.group_id),
             .group_name = optional_view(group.group_name)};
+}
+
+/// @brief Cuts configured client/hello text to MAX_FRIENDLY_NAME_BYTES at a UTF-8 character
+/// boundary, warning when it was longer
+void cut_hello_text(std::string& text, const char* field) {
+    const size_t kept = utf8_truncate(text, MAX_FRIENDLY_NAME_BYTES).size();
+    if (kept < text.size()) {
+        SS_LOGW(TAG, "Truncating %s to the %zu bytes client/hello allows", field,
+                MAX_FRIENDLY_NAME_BYTES);
+        text.resize(kept);
+    }
+}
+
+/// @brief cut_hello_text() for an optional device_info string, which is left alone while unset
+void cut_hello_text(std::optional<std::string>& text, const char* field) {
+    if (text.has_value()) {
+        cut_hello_text(text.value(), field);
+    }
 }
 
 }  // namespace
@@ -370,6 +414,45 @@ struct SendspinClient::TaskState {
     uint32_t high_performance_requests{0};
 };
 
+template <typename Visit>
+void SendspinClient::for_each_role([[maybe_unused]] Visit&& visit) const {
+#ifdef SENDSPIN_ENABLE_PLAYER
+    if (this->player_) {
+        visit(*this->player_->impl_, SendspinRole::PLAYER);
+    }
+#endif
+#ifdef SENDSPIN_ENABLE_CONTROLLER
+    if (this->controller_) {
+        visit(*this->controller_->impl_, SendspinRole::CONTROLLER);
+    }
+#endif
+#ifdef SENDSPIN_ENABLE_METADATA
+    if (this->metadata_) {
+        visit(*this->metadata_->impl_, SendspinRole::METADATA);
+    }
+#endif
+#ifdef SENDSPIN_ENABLE_COLOR
+    if (this->color_) {
+        visit(*this->color_->impl_, SendspinRole::COLOR);
+    }
+#endif
+#ifdef SENDSPIN_ENABLE_ARTWORK
+    if (this->artwork_) {
+        visit(*this->artwork_->impl_, SendspinRole::ARTWORK);
+    }
+#endif
+#ifdef SENDSPIN_ENABLE_VISUALIZER
+    if (this->visualizer_) {
+        visit(*this->visualizer_->impl_, SendspinRole::VISUALIZER);
+    }
+#endif
+#ifdef SENDSPIN_ENABLE_SOURCE
+    if (this->source_) {
+        visit(*this->source_->impl_, SendspinRole::SOURCE);
+    }
+#endif
+}
+
 // ============================================================================
 // Constructor / Destructor
 // ============================================================================
@@ -475,6 +558,21 @@ bool SendspinClient::start() {
                 STATIC_PAIRING_CODE_DIGITS);
         return false;
     }
+    // MIN_BURST_SIZE and MAX_BURST_INTERVAL_MS keep bursts within messaging.md "Clock
+    // Synchronization"; an interval of at least one more millisecond than messages leaves each
+    // message a wait of at least 1 ms (SendspinTimeBurst).
+    const uint8_t burst_size = this->config_.time_burst_size;
+    const int64_t burst_interval_ms = this->config_.time_burst_interval_ms;
+    if (burst_size < SendspinClientConfig::MIN_BURST_SIZE || burst_interval_ms <= burst_size ||
+        burst_interval_ms > SendspinClientConfig::MAX_BURST_INTERVAL_MS) {
+        SS_LOGE(TAG,
+                "Time bursts of %u messages %" PRId64
+                " ms apart are out of range (at least %u messages, more ms than messages, at "
+                "most %" PRId64 " ms); cannot start",
+                burst_size, burst_interval_ms, SendspinClientConfig::MIN_BURST_SIZE,
+                SendspinClientConfig::MAX_BURST_INTERVAL_MS);
+        return false;
+    }
     for (size_t i = 0; i < this->config_.application_roles.size(); ++i) {
         SendspinApplicationRole& app_role = this->config_.application_roles[i];
         if (!is_valid_application_role_name(app_role.role)) {
@@ -505,6 +603,13 @@ bool SendspinClient::start() {
             app_role.support_json = std::move(normalized);
         }
     }
+    // messaging.md "client/hello": name and each device_info string are at most 64 bytes of
+    // UTF-8. Cut rather than refused, so a long device name does not keep the device off the
+    // network.
+    cut_hello_text(this->config_.name, "name");
+    cut_hello_text(this->config_.product_name, "product_name");
+    cut_hello_text(this->config_.manufacturer, "manufacturer");
+    cut_hello_text(this->config_.software_version, "software_version");
 
     // lifecycle_ stays STOPPED until every step below has succeeded. Marking the client running
     // up front would report it started even when this function returns false (e.g. identity
@@ -944,50 +1049,14 @@ void SendspinClient::drain_inbox() {
 
     // Catches each role up on a teardown: with `cleared` null, to the role's current generation;
     // otherwise only the role a *_CLEARED event names, to the generation it carries.
-    // [[maybe_unused]]: with every role compiled out the body is empty.
-    const auto catch_up_roles = [&]([[maybe_unused]] const InboxEvent* cleared) {
-        [[maybe_unused]] const auto catch_up = [cleared](auto& impl, InboxEventType type) {
+    const auto catch_up_roles = [this](const InboxEvent* cleared) {
+        this->for_each_role([cleared](auto& impl, SendspinRole role) {
             if (cleared == nullptr) {
                 catch_up_teardown(impl, impl.cleanup_generation.load(std::memory_order_acquire));
-            } else if (cleared->type == type) {
+            } else if (is_cleared_event_of(cleared->type, role)) {
                 catch_up_teardown(impl, cleared->epoch);
             }
-        };
-#ifdef SENDSPIN_ENABLE_PLAYER
-        if (this->player_) {
-            catch_up(*this->player_->impl_, InboxEventType::PLAYER_CLEARED);
-        }
-#endif
-#ifdef SENDSPIN_ENABLE_CONTROLLER
-        if (this->controller_) {
-            catch_up(*this->controller_->impl_, InboxEventType::CONTROLLER_CLEARED);
-        }
-#endif
-#ifdef SENDSPIN_ENABLE_METADATA
-        if (this->metadata_) {
-            catch_up(*this->metadata_->impl_, InboxEventType::METADATA_CLEARED);
-        }
-#endif
-#ifdef SENDSPIN_ENABLE_COLOR
-        if (this->color_) {
-            catch_up(*this->color_->impl_, InboxEventType::COLOR_CLEARED);
-        }
-#endif
-#ifdef SENDSPIN_ENABLE_ARTWORK
-        if (this->artwork_) {
-            catch_up(*this->artwork_->impl_, InboxEventType::ARTWORK_CLEARED);
-        }
-#endif
-#ifdef SENDSPIN_ENABLE_VISUALIZER
-        if (this->visualizer_) {
-            catch_up(*this->visualizer_->impl_, InboxEventType::VISUALIZER_CLEARED);
-        }
-#endif
-#ifdef SENDSPIN_ENABLE_SOURCE
-        if (this->source_) {
-            catch_up(*this->source_->impl_, InboxEventType::SOURCE_CLEARED);
-        }
-#endif
+        });
     };
 
     // --- Server information ---
@@ -1046,12 +1115,8 @@ void SendspinClient::drain_inbox() {
                     // awaiting_sync_idle_events (the sync-idle gate itself is untouched).
                     case InboxEventType::PLAYER_STREAM: {
 #ifdef SENDSPIN_ENABLE_PLAYER
-                        if (this->player_ &&
-                            event_is_current(event.epoch,
-                                             this->player_->impl_->cleanup_generation.load(
-                                                 std::memory_order_acquire),
-                                             TAG, "a player stream event")) {
-                            catch_up_teardown(*this->player_->impl_, event.epoch);
+                        if (this->player_ && take_stream_event(*this->player_->impl_, event,
+                                                               "a player stream event")) {
                             this->player_->impl_->on_stream_ring_event(event);
                         }
 #endif
@@ -1071,15 +1136,12 @@ void SendspinClient::drain_inbox() {
                         catch_up_roles(&event);
                         break;
                     // ARTWORK_STREAM / VISUALIZER_STREAM: code is the role-local
-                    // ArtworkEventType/VisualizerEventType.
+                    // ArtworkEventType/VisualizerEventType. The visualizer's are appended to its
+                    // held_events, which its role drain fires.
                     case InboxEventType::ARTWORK_STREAM: {
 #ifdef SENDSPIN_ENABLE_ARTWORK
-                        if (this->artwork_ &&
-                            event_is_current(event.epoch,
-                                             this->artwork_->impl_->cleanup_generation.load(
-                                                 std::memory_order_acquire),
-                                             TAG, "an artwork stream event")) {
-                            catch_up_teardown(*this->artwork_->impl_, event.epoch);
+                        if (this->artwork_ && take_stream_event(*this->artwork_->impl_, event,
+                                                                "an artwork stream event")) {
                             this->artwork_->impl_->handle_stream_ring_event(
                                 static_cast<ArtworkEventType>(event.code));
                         }
@@ -1088,14 +1150,9 @@ void SendspinClient::drain_inbox() {
                     }
                     case InboxEventType::VISUALIZER_STREAM: {
 #ifdef SENDSPIN_ENABLE_VISUALIZER
-                        if (this->visualizer_ &&
-                            event_is_current(event.epoch,
-                                             this->visualizer_->impl_->cleanup_generation.load(
-                                                 std::memory_order_acquire),
-                                             TAG, "a visualizer stream event")) {
-                            catch_up_teardown(*this->visualizer_->impl_, event.epoch);
-                            this->visualizer_->impl_->handle_stream_ring_event(
-                                static_cast<VisualizerEventType>(event.code), event.epoch);
+                        if (this->visualizer_ && take_stream_event(*this->visualizer_->impl_, event,
+                                                                   "a visualizer stream event")) {
+                            this->visualizer_->impl_->on_stream_ring_event(event);
                         }
 #endif
                         break;
@@ -1103,12 +1160,8 @@ void SendspinClient::drain_inbox() {
                     // SOURCE_STREAM: code is the role-local SourceStreamEventType.
                     case InboxEventType::SOURCE_STREAM: {
 #ifdef SENDSPIN_ENABLE_SOURCE
-                        if (this->source_ &&
-                            event_is_current(event.epoch,
-                                             this->source_->impl_->cleanup_generation.load(
-                                                 std::memory_order_acquire),
-                                             TAG, "a source stream event")) {
-                            catch_up_teardown(*this->source_->impl_, event.epoch);
+                        if (this->source_ && take_stream_event(*this->source_->impl_, event,
+                                                               "a source stream event")) {
                             this->source_->impl_->handle_stream_ring_event(
                                 static_cast<SourceStreamEventType>(event.code));
                         }
@@ -1216,6 +1269,11 @@ void SendspinClient::drain_inbox() {
 #ifdef SENDSPIN_ENABLE_ARTWORK
     if (this->artwork_ && this->artwork_->impl_->needs_drain(slot_bits)) {
         this->artwork_->impl_->drain_events();
+    }
+#endif
+#ifdef SENDSPIN_ENABLE_VISUALIZER
+    if (this->visualizer_ && this->visualizer_->impl_->needs_drain(slot_bits)) {
+        this->visualizer_->impl_->drain_events();
     }
 #endif
 
@@ -1466,27 +1524,13 @@ ClientStateMessage SendspinClient::build_client_state() const {
     state_msg.available = this->available_;
 
     // Every role's object: the protocol task sends each admitted connection the objects of the
-    // roles it owns and has active (client_state_for_roles()).
-#ifdef SENDSPIN_ENABLE_PLAYER
-    if (this->player_) {
-        this->player_->impl_->build_state_fields(state_msg);
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_ARTWORK
-    if (this->artwork_) {
-        this->artwork_->impl_->build_state_fields(state_msg);
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_VISUALIZER
-    if (this->visualizer_) {
-        this->visualizer_->impl_->build_state_fields(state_msg);
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_SOURCE
-    if (this->source_) {
-        this->source_->impl_->build_state_fields(state_msg);
-    }
-#endif
+    // roles it owns and has active (client_state_for_roles()). Only the player, artwork,
+    // visualizer and source have one.
+    this->for_each_role([&state_msg](auto& impl, SendspinRole) {
+        if constexpr (requires { impl.build_state_fields(state_msg); }) {
+            impl.build_state_fields(state_msg);
+        }
+    });
     return state_msg;
 }
 
@@ -1559,43 +1603,13 @@ void SendspinClient::cleanup_connection_state(uint16_t teardown_roles) {
         });
     }
 
-#ifdef SENDSPIN_ENABLE_PLAYER
-    if (this->player_ && (teardown_roles & role_mask_bit(SendspinRole::PLAYER)) != 0) {
-        this->player_->impl_->cleanup();
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_CONTROLLER
-    if (this->controller_ && (teardown_roles & role_mask_bit(SendspinRole::CONTROLLER)) != 0) {
-        this->controller_->impl_->cleanup();
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_METADATA
-    if (this->metadata_ && (teardown_roles & role_mask_bit(SendspinRole::METADATA)) != 0) {
-        this->metadata_->impl_->cleanup();
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_COLOR
-    if (this->color_ && (teardown_roles & role_mask_bit(SendspinRole::COLOR)) != 0) {
-        this->color_->impl_->cleanup();
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_ARTWORK
-    if (this->artwork_ && (teardown_roles & role_mask_bit(SendspinRole::ARTWORK)) != 0) {
-        this->artwork_->impl_->cleanup();
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_VISUALIZER
-    if (this->visualizer_ && (teardown_roles & role_mask_bit(SendspinRole::VISUALIZER)) != 0) {
-        this->visualizer_->impl_->cleanup();
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_SOURCE
-    // The connection is going away, or stop() ended the stream in its shutdown pass: the stream
-    // closes without a client-stream/end.
-    if (this->source_ && (teardown_roles & role_mask_bit(SendspinRole::SOURCE)) != 0) {
-        this->source_->impl_->cleanup();
-    }
-#endif
+    // For the source, the connection is going away, or stop() ended the stream in its shutdown
+    // pass: the stream closes without a client-stream/end.
+    this->for_each_role([teardown_roles](auto& impl, SendspinRole role) {
+        if ((teardown_roles & role_mask_bit(role)) != 0) {
+            impl.cleanup();
+        }
+    });
 }
 
 bool SendspinClient::hello_within_cap() {
@@ -1660,41 +1674,7 @@ void SendspinClient::build_client_hello(ClientHelloMessage& msg) {
     msg.application_roles = this->config_.application_roles;
 
     // Let each role add its fields to the hello message
-#ifdef SENDSPIN_ENABLE_PLAYER
-    if (this->player_) {
-        this->player_->impl_->build_hello_fields(msg);
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_CONTROLLER
-    if (this->controller_) {
-        this->controller_->impl_->build_hello_fields(msg);
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_METADATA
-    if (this->metadata_) {
-        this->metadata_->impl_->build_hello_fields(msg);
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_COLOR
-    if (this->color_) {
-        this->color_->impl_->build_hello_fields(msg);
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_ARTWORK
-    if (this->artwork_) {
-        this->artwork_->impl_->build_hello_fields(msg);
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_VISUALIZER
-    if (this->visualizer_) {
-        this->visualizer_->impl_->build_hello_fields(msg);
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_SOURCE
-    if (this->source_) {
-        this->source_->impl_->build_hello_fields(msg);
-    }
-#endif
+    this->for_each_role([&msg](auto& impl, SendspinRole) { impl.build_hello_fields(msg); });
 }
 
 // ============================================================================
@@ -1712,9 +1692,10 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     }
     const ClientStateMessage& snapshot = client_state.value();
 
-    // messaging.md "client/state": a player or source reports `available: true` only after
-    // clock synchronization, and `false` would mean it will not yield, so the state waits for
-    // this connection's first measurement when it owns either; run_time_sync() sends it then.
+    // messaging.md "Clock Synchronization" and "stream/start": a connection that owns an active
+    // player or source sends no client/state, neither its initial one nor the update an
+    // activation of either requires (which lets the server start that stream), until its time
+    // filter has a measurement; run_time_sync() sends it then.
     bool clocked_role = false;
 #ifdef SENDSPIN_ENABLE_PLAYER
     clocked_role =
@@ -1724,7 +1705,7 @@ void SendspinClient::publish_client_state(SendspinConnection* conn) {
     clocked_role = clocked_role || (this->source_ && this->connection_manager_->owns_role(
                                                          conn, SendspinRole::SOURCE));
 #endif
-    const bool waits_for_clock = snapshot.available && clocked_role && !conn->is_time_synced();
+    const bool waits_for_clock = clocked_role && !conn->is_time_synced();
     entry->state_held = waits_for_clock;
     if (waits_for_clock) {
         return;
@@ -1765,22 +1746,52 @@ void SendspinClient::merge_group_update(const GroupUpdatePayload& delta) {
 }
 
 // ============================================================================
+// SendspinPersistenceProvider
+// ============================================================================
+
+std::optional<size_t> SendspinPersistenceProvider::read_blob(std::string_view key,
+                                                             std::span<uint8_t> out) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    auto blob = this->load_blob(std::string(key));
+#pragma GCC diagnostic pop
+    if (!blob.has_value()) {
+        return std::nullopt;
+    }
+    std::optional<size_t> length;
+    if (blob->size() <= out.size()) {
+        std::copy(blob->begin(), blob->end(), out.begin());
+        length = blob->size();
+    }
+    // The blob may be a private key or a PSK.
+    secure_zero_container(blob.value());
+    return length;
+}
+
+bool SendspinPersistenceProvider::write_blob(std::string_view key, std::span<const uint8_t> data) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    return this->save_blob(std::string(key), data.data(), data.size());
+#pragma GCC diagnostic pop
+}
+
+// ============================================================================
 // Persistence & identity
 // ============================================================================
 
 bool SendspinClient::load_or_generate_identity() {
     if (this->persistence_provider_ != nullptr) {
-        auto saved_priv = this->persistence_provider_->load_blob(persistence_keys::KEYPAIR);
+        std::array<uint8_t, persistence_keys::KEYPAIR_SIZE> priv_bytes{};
+        const auto saved_len =
+            this->persistence_provider_->read_blob(persistence_keys::KEYPAIR, priv_bytes);
         // No codec involved: the keypair blob is the raw private key, so the only validation
         // needed here is the exact-length check: anything else is corrupt or the wrong key.
-        if (saved_priv.has_value() && saved_priv->size() == persistence_keys::KEYPAIR_SIZE) {
-            std::array<uint8_t, 32> priv_bytes{};
-            std::copy(saved_priv->begin(), saved_priv->end(), priv_bytes.begin());
-            auto loaded = Identity::from_private_bytes(priv_bytes);
-            // The two plain byte buffers holding the raw private key cannot wipe themselves the
-            // way every Identity-shaped copy does via ~Identity().
-            secure_zero_container(priv_bytes);
-            secure_zero_container(saved_priv.value());
+        const bool whole_key = saved_len == persistence_keys::KEYPAIR_SIZE;
+        auto loaded = whole_key ? Identity::from_private_bytes(priv_bytes) : std::nullopt;
+        // The plain byte buffer cannot wipe itself the way every Identity-shaped copy does via
+        // ~Identity(), and a failed read may still have left part of a key in it.
+        secure_zero_container(priv_bytes);
+        if (whole_key) {
             if (loaded.has_value()) {
                 this->identity_ = std::make_unique<Identity>(loaded.value());
                 this->client_id_ = this->identity_->peer_id();
@@ -1791,9 +1802,9 @@ bool SendspinClient::load_or_generate_identity() {
             // as an all-zero identity: generate a fresh one (the device will need to re-pair)
             // rather than proceed with a predictable key.
             SS_LOGW(TAG, "Stored static keypair is invalid; generating a new one");
-        } else if (saved_priv.has_value()) {
+        } else if (saved_len.has_value()) {
             SS_LOGW(TAG, "Stored static keypair has the wrong size (%zu bytes); regenerating",
-                    saved_priv->size());
+                    saved_len.value());
         }
     }
 
@@ -1810,9 +1821,8 @@ bool SendspinClient::load_or_generate_identity() {
     this->client_id_ = this->identity_->peer_id();
 
     if (this->persistence_provider_ != nullptr) {
-        if (this->persistence_provider_->save_blob(persistence_keys::KEYPAIR,
-                                                   this->identity_->private_bytes.data(),
-                                                   this->identity_->private_bytes.size()) &&
+        if (this->persistence_provider_->write_blob(persistence_keys::KEYPAIR,
+                                                    this->identity_->private_bytes) &&
             this->persistence_provider_->commit()) {
             SS_LOGI(TAG, "Generated and persisted static keypair; client_id=%s",
                     this->client_id_.c_str());
@@ -1832,9 +1842,10 @@ void SendspinClient::load_last_played_server() {
         return;
     }
 
-    auto key_blob = this->persistence_provider_->load_blob(persistence_keys::LAST_PLAYED);
-    if (key_blob.has_value() && key_blob->size() == persistence_keys::LAST_PLAYED_SIZE) {
-        std::string server_id = b64url_encode(key_blob->data(), key_blob->size());
+    std::array<uint8_t, persistence_keys::LAST_PLAYED_SIZE> key_blob{};
+    if (this->persistence_provider_->read_blob(persistence_keys::LAST_PLAYED, key_blob) ==
+        persistence_keys::LAST_PLAYED_SIZE) {
+        std::string server_id = b64url_encode(key_blob.data(), key_blob.size());
         this->connection_manager_->set_last_played_server_id(server_id);
         SS_LOGI(TAG, "Loaded last played server: %s", server_id.c_str());
     }
@@ -1863,8 +1874,7 @@ void SendspinClient::write_last_played_server(std::string_view server_id) {
                     static_cast<int>(server_id.size()), server_id.data());
             return;
         }
-        if (this->persistence_provider_->save_blob(persistence_keys::LAST_PLAYED, key->data(),
-                                                   key->size())) {
+        if (this->persistence_provider_->write_blob(persistence_keys::LAST_PLAYED, key.value())) {
             SS_LOGD(TAG, "Persisted last played server: %.*s", static_cast<int>(server_id.size()),
                     server_id.data());
         } else {
@@ -1890,8 +1900,7 @@ void SendspinClient::on_handshake_complete(SendspinConnection* conn) {
     this->publish_client_state(conn);
 }
 
-void SendspinClient::apply_role_removals([[maybe_unused]] SendspinConnection* conn,
-                                         [[maybe_unused]] uint16_t removed_roles) {
+void SendspinClient::apply_role_removals(SendspinConnection* conn, uint16_t removed_roles) {
     // messaging.md "server/activate", "When applying a server/activate, the client MUST": every
     // removed server-to-client stream role stops its remaining output and clears its buffers, even
     // where an earlier stream/end had let buffered data finish, and every removed role with a
@@ -1903,45 +1912,44 @@ void SendspinClient::apply_role_removals([[maybe_unused]] SendspinConnection* co
     // the role may be re-added later. Coming back is the role's ordinary start path: a role
     // whose state object the server needs again is carried by the client/state the activation
     // publishes, and a stream role re-arms on the next stream/start.
+    this->for_each_role([conn, removed_roles](auto& impl, SendspinRole role) {
+        if ((removed_roles & role_mask_bit(role)) == 0) {
+            return;
+        }
+        SS_LOGI(TAG, "Role %s left its connection: stopping the role", to_cstr(role));
+        // roles/source/v1.md "Source command semantics": the removal clears the authorization and
+        // ends an open stream with client-stream/end, on a connection that stays up.
+        if constexpr (requires { impl.end_stream(conn); }) {
+            impl.end_stream(conn);
+        }
+        // For artwork, roles/artwork/v1.md "Server -> Client: Artwork (Binary)" clears the current
+        // image and discards the pending one for the whole role, which cleanup() carries out per
+        // channel.
+        impl.cleanup();
+    });
+}
+
+void SendspinClient::end_playback_streams([[maybe_unused]] SendspinConnection* conn) {
+    // messaging.md "stream/start" has the client discard player and visualizer data once
+    // 'playback' is gone. A stream the server left running ends here, so the stream/start a new
+    // 'playback' brings starts a stream rather than updating a stale one.
+    [[maybe_unused]] const ConnectionManager& manager = *this->connection_manager_;
 #ifdef SENDSPIN_ENABLE_PLAYER
-    if (this->player_ && role_removed(removed_roles, SendspinRole::PLAYER)) {
-        this->player_->impl_->cleanup();
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_CONTROLLER
-    if (this->controller_ && role_removed(removed_roles, SendspinRole::CONTROLLER)) {
-        this->controller_->impl_->cleanup();
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_METADATA
-    if (this->metadata_ && role_removed(removed_roles, SendspinRole::METADATA)) {
-        this->metadata_->impl_->cleanup();
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_COLOR
-    if (this->color_ && role_removed(removed_roles, SendspinRole::COLOR)) {
-        this->color_->impl_->cleanup();
-    }
-#endif
-#ifdef SENDSPIN_ENABLE_ARTWORK
-    // roles/artwork/v1.md "Server -> Client: Artwork (Binary)" clears the current image and
-    // discards the pending one for the whole role, which is what cleanup() carries out per
-    // channel.
-    if (this->artwork_ && role_removed(removed_roles, SendspinRole::ARTWORK)) {
-        this->artwork_->impl_->cleanup();
+    // A STREAM_END behind the stream's own fires nothing (PlayerRole::Impl::drain_events())
+    if (this->player_ && manager.owns_role(conn, SendspinRole::PLAYER)) {
+        this->player_->impl_->handle_stream_end();
     }
 #endif
 #ifdef SENDSPIN_ENABLE_VISUALIZER
-    if (this->visualizer_ && role_removed(removed_roles, SendspinRole::VISUALIZER)) {
-        this->visualizer_->impl_->cleanup();
+    // Only a running stream: the visualizer reports every STREAM_END it queues
+    if (this->visualizer_ && manager.owns_role(conn, SendspinRole::VISUALIZER) &&
+        this->visualizer_->impl_->stream_active) {
+        this->visualizer_->impl_->handle_stream_end();
     }
 #endif
 #ifdef SENDSPIN_ENABLE_SOURCE
-    // roles/source/v1.md "Source command semantics": the removal clears the authorization and ends
-    // an open stream with client-stream/end, on a connection that stays up.
-    if (this->source_ && role_removed(removed_roles, SendspinRole::SOURCE)) {
+    if (this->source_ && manager.owns_role(conn, SendspinRole::SOURCE)) {
         this->source_->impl_->end_stream(conn);
-        this->source_->impl_->cleanup();
     }
 #endif
 }

@@ -3,6 +3,9 @@
 #include <Preferences.h>
 #include <atomic>
 #include <app/server/Server.h>
+#include <app/clusters/time-synchronization-server/DefaultTimeSyncDelegate.h>
+#include <app/clusters/time-synchronization-server/time-synchronization-cluster.h>
+#include <esp_sntp.h>
 #include <platform/CHIPDeviceLayer.h>
 #include "config.h"
 #include "core.h"
@@ -20,6 +23,33 @@ static LampLight light;
 static Preferences prefs;
 static State state;
 static uint16_t switchEndpoint;
+
+namespace timeSync = chip::app::Clusters::TimeSynchronization;
+
+static bool configureRoot() {
+  auto *root = esp_matter::endpoint::get(esp_matter::node::get(), 0);
+  if (!root) return false;
+  // The C6 SDK also supports Thread, but this product commissions over Wi-Fi.
+  auto *threadDiagnostics = esp_matter::cluster::get(root, chip::app::Clusters::ThreadNetworkDiagnostics::Id);
+  if (threadDiagnostics && esp_matter::cluster::destroy(threadDiagnostics) != ESP_OK) return false;
+  if (esp_matter::cluster::get(root, timeSync::Id)) return true;
+  static timeSync::DefaultTimeSyncDelegate delegate;
+  esp_matter::cluster::time_synchronization::config_t config;
+  config.delegate = &delegate;
+  return esp_matter::cluster::time_synchronization::create(root, &config, esp_matter::CLUSTER_FLAG_SERVER);
+}
+
+static std::atomic<bool> fallbackTimeReceived{false};
+static void reportFallbackTime(intptr_t) {
+  constexpr uint64_t matterEpochUnixSeconds = 946684800;
+  const auto now = time(nullptr);
+  if (now < 1704067200) return;
+  auto &server = timeSync::TimeSynchronizationServer::Instance();
+  auto error = server.SetUTCTime(0, (uint64_t(now) - matterEpochUnixSeconds) * 1000000,
+                                timeSync::GranularityEnum::kSecondsGranularity,
+                                timeSync::TimeSourceEnum::kNonMatterSNTP);
+  if (error != CHIP_NO_ERROR) Serial.printf("TimeSync fallback report failed: %s\n", chip::ErrorStr(error));
+}
 
 static bool beginSwitch() {
   namespace feature = esp_matter::cluster::switch_cluster::feature;
@@ -65,7 +95,13 @@ static bool settingsDirty = false;
 static uint32_t settingsChanged = 0, pairingStarted = 0;
 
 static void showPairing() {
-  snprintf(pairingText, sizeof(pairingText), "PAIR %s   ", Matter.getManualPairingCode().c_str());
+  const String code = Matter.getManualPairingCode();
+  if (code.length() == 11) {
+    snprintf(pairingText, sizeof(pairingText), "PAIR %.4s-%.3s-%.4s   ",
+             code.c_str(), code.c_str() + 4, code.c_str() + 7);
+  } else {
+    snprintf(pairingText, sizeof(pairingText), "PAIR %s   ", code.c_str());
+  }
   pairingStarted = millis();
   Serial.printf("Matter manual pairing code: %s\nQR code: %s\n",
                 Matter.getManualPairingCode().c_str(), Matter.getOnboardingQRCodeUrl().c_str());
@@ -95,6 +131,11 @@ static void readInitialPairing(intptr_t) {
   // preference writes. Read the actual server state after startup.
   using namespace chip::app::Clusters;
   esp_matter_attr_val_t value;
+  if (light.getAttributeVal(BooleanStateConfiguration::Id,
+                            BooleanStateConfiguration::Attributes::CurrentSensitivityLevel::Id, &value)) {
+    if (sendspinSetSensitivity(value.val.u8))
+      Serial.printf("Sendspin Matter sensitivity: %u\n", value.val.u8);
+  }
   LightChange initial{light.getOnOff(), light.getBrightness()};
   if (light.getAttributeVal(OnOff::Id, OnOff::Attributes::OnOff::Id, &value)) {
     initial.on = value.val.b;
@@ -126,10 +167,10 @@ static bool validTime(tm &local, time_t &now) {
   now = time(nullptr);
   return now >= 1704067200 && localtime_r(&now, &local);
 }
-static void scroll(Frame &frame, const char *message, uint32_t elapsed, int y = 5) {
+static void scroll(Frame &frame, const char *message, uint32_t elapsed, uint32_t msPerPixel = 110) {
   unsigned width = strlen(message) * 4;
-  int x = 16 - int((elapsed / 110) % (width + 16));
-  text(frame, message, x, y);
+  int x = 16 - int((elapsed / msPerPixel) % (width + 16));
+  text(frame, message, x, 5);
 }
 
 void setup() {
@@ -170,11 +211,11 @@ void setup() {
     if (event == MATTER_COMMISSIONING_WINDOW_CLOSED) pairing.store(false);
     if (event == MATTER_COMMISSIONING_COMPLETE) pairing.store(false);
   });
-  if (!light.beginWithModes(state, [](Mode mode) { xQueueOverwrite(modeChanges, &mode); }) || !beginSwitch()) {
+  if (!Matter.selectNetwork(MATTER_NETWORK_WIFI) || !light.beginWithModes(state, [](Mode mode) { xQueueOverwrite(modeChanges, &mode); }) || !configureRoot() || !beginSwitch()) {
     Serial.println("Fatal: Matter endpoint creation failed");
     while (true) delay(1000);
   }
-  Serial.println("Matter endpoint initialized; starting network");
+  Serial.println("Matter root configured: Wi-Fi, TimeSync, no Thread diagnostics");
   // BLE commissioning supplies Wi-Fi credentials, without an AP or web console.
   Matter.begin();
   if (chip::DeviceLayer::PlatformMgr().ScheduleWork(readInitialPairing, 0) != CHIP_NO_ERROR)
@@ -222,7 +263,7 @@ void loop() {
     applyLocalState(next);
   }
   wasPlaying = playing;
-  const bool starsActive = state.on && (state.mode == Mode::SendspinStars || state.mode == Mode::SendspinTerrain) && !pairing.load();
+  const bool starsActive = state.on && (state.mode == Mode::SendspinStars || state.mode == Mode::SendspinCircles) && !pairing.load();
   static bool wasStarsActive = false;
   static uint32_t lastStarsUse = 0;
   if (starsActive) {
@@ -254,11 +295,11 @@ void loop() {
   // The normal controls remain the button and Matter Mode Select.
   if (Serial.available()) {
     char command = Serial.read();
-    if (!pairing.load() && (command == 's' || command == 'c')) {
+    if (!pairing.load() && (command == 's' || command == 'c' || command == 'w')) {
       State next = state; next.on = true;
-      next.mode = command == 's' ? Mode::SendspinStars : Mode::BigClock;
+      next.mode = command == 's' ? Mode::SendspinStars : command == 'w' ? Mode::Weather : Mode::BigClock;
       applyLocalState(next);
-      Serial.printf("USB mode request: %s\n", command == 's' ? "Sendspin Stars" : "Big Clock");
+      Serial.printf("USB mode request: %s\n", command == 's' ? "Sendspin Stars" : command == 'w' ? "Weather" : "Big Clock");
     }
   }
   if (pairingError.exchange(false)) Serial.println("Pairing window unavailable; existing pairing retained");
@@ -272,15 +313,22 @@ void loop() {
   tm local{}; time_t utc;
   bool timeReady = validTime(local, utc);
   const bool networkReady = weatherNetworkReady();
-  static bool hadNetwork = false, ntpStarted = false, reportedTime = false;
-  static uint32_t ntpAttempt = 0;
-  if (networkReady && (!hadNetwork || !ntpStarted ||
-      (!timeReady && uint32_t(now - ntpAttempt) >= 60000))) {
-    // Start SNTP after Matter's station actually has an IP address, rather
-    // than before the network exists. Retry if initial DNS/NTP was unavailable.
+  static bool hadNetwork = false, fallbackStarted = false, reportedTime = false;
+  static uint32_t networkSince = 0;
+  if (networkReady && !hadNetwork) networkSince = now;
+  // Give the commissioner first chance to set UTC through TimeSync.
+  if (networkReady && !pairing.load() && !timeReady && !fallbackStarted &&
+      uint32_t(now - networkSince) >= 60000) {
+    sntp_set_time_sync_notification_cb([](timeval *) { fallbackTimeReceived.store(true); });
     configTzTime(TIMEZONE, NTP_SERVER, NTP_BACKUP_SERVER, NTP_SECOND_BACKUP_SERVER);
-    ntpStarted = true; ntpAttempt = now;
-    Serial.println("Network ready; synchronizing time");
+    fallbackStarted = true;
+    Serial.println("Awaiting Matter UTC timed out; trying SNTP once");
+  }
+  if (fallbackStarted && (timeReady || !networkReady)) {
+    esp_sntp_stop();
+    fallbackStarted = false;
+    if (fallbackTimeReceived.exchange(false))
+      chip::DeviceLayer::PlatformMgr().ScheduleWork(reportFallbackTime, 0);
   }
   hadNetwork = networkReady;
   if (timeReady && !reportedTime) {
@@ -288,26 +336,39 @@ void loop() {
     Serial.printf("Time ready: %04d-%02d-%02d %02d:%02d\n", local.tm_year + 1900,
                   local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min);
   }
-  static bool requested = false;
+  static bool wasWeatherSelected = false;
   static uint32_t weatherAttempt = 0;
-  if (!starsActive && !sendspinStarsBusy() && timeReady && networkReady &&
-      (!requested || ((state.on && state.mode == Mode::Weather) &&
-       uint32_t(now - weatherAttempt) >= (weatherReading().valid ? WEATHER_INTERVAL_MS : 60000)))) {
-    weatherRequest(); weatherAttempt = now; requested = true;
+  const bool weatherSelected = state.on && state.mode == Mode::Weather &&
+      timeReady && networkReady && !pairing.load() && !playing;
+  const auto lastWeather = weatherReading();
+  const bool refreshDue = !lastWeather.valid ||
+      int32_t(lastWeather.updated - weatherAttempt) < 0 ||
+      uint32_t(now - lastWeather.updated) >= WEATHER_INTERVAL_MS;
+  if (weatherSelected && (!wasWeatherSelected ||
+      (refreshDue && !weatherBusy() && uint32_t(now - weatherAttempt) >= 15000))) {
+    weatherRequest();
+    weatherAttempt = now;
   }
+  wasWeatherSelected = weatherSelected;
   static uint32_t rendered = 0;
-  if (uint32_t(now - rendered) >= 50) {
+  const uint32_t frameInterval = state.mode == Mode::SendspinCircles ? 25 : 50;
+  if (uint32_t(now - rendered) >= frameInterval) {
     rendered = now;
     Frame frame;
     const bool pairingVisible = pairing.load();
     char sendspinCode[8];
     const bool sendspinPairing = !pairingVisible && sendspinStarsPairingCode(sendspinCode);
     displayBrightness((pairingVisible || sendspinPairing) ? 96 : (state.on ? state.brightness : 0));
-    if (pairingVisible) scroll(frame, pairingText, now - pairingStarted);
+    constexpr uint32_t pairingScrollMsPerPixel = 220;
+    static bool wasSendspinPairing = false;
+    static uint32_t sendspinPairingStarted = 0;
+    if (sendspinPairing && !wasSendspinPairing) sendspinPairingStarted = now;
+    wasSendspinPairing = sendspinPairing;
+    if (pairingVisible) scroll(frame, pairingText, now - pairingStarted, pairingScrollMsPerPixel);
     else if (sendspinPairing) {
       char message[24];
       snprintf(message, sizeof(message), "SENDSPIN %s   ", sendspinCode);
-      scroll(frame, message, now);
+      scroll(frame, message, now - sendspinPairingStarted, pairingScrollMsPerPixel);
     } else if (state.on) {
       switch (state.mode) {
         case Mode::BigClock:
@@ -326,8 +387,8 @@ void loop() {
           break;
         }
         case Mode::SendspinStars:
-        case Mode::SendspinTerrain:
-          sendspinStarsDraw(frame, now, state.mode == Mode::SendspinTerrain);
+        case Mode::SendspinCircles:
+          sendspinStarsDraw(frame, now, state.mode == Mode::SendspinCircles);
           break;
         case Mode::Moon:
           if (timeReady) {

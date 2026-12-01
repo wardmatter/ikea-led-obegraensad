@@ -53,10 +53,15 @@ static void worker(void *) {
     if (!enabled.load() || !weatherNetworkReady() || time(nullptr) < 1704067200) continue;
     // Leave headroom for the resident Sendspin client and incoming connections.
     if (ESP.getFreeHeap() < 40000 ||
-        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 18000) continue;
+        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 18000) {
+      Serial.printf("Weather deferred: free_heap=%u largest_block=%u\n", ESP.getFreeHeap(),
+                    unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+      continue;
+    }
     NetworkClientSecure client;
     client.setCACertBundle(certBundleStart, certBundleEnd - certBundleStart);
     client.setTimeout(8000);
+    client.setHandshakeTimeout(8);
     HTTPClient http;
     // Same service and JSON format as the original WeatherPlugin. Empty city
     // uses wttr.in's public-IP location detection, without a separate API.
@@ -70,6 +75,13 @@ static void worker(void *) {
     int status = http.GET();
     if (status != HTTP_CODE_OK) {
       Serial.printf("Weather fetch failed: HTTP %d (%s)\n", status, HTTPClient::errorToString(status).c_str());
+      if (status < 0) {
+        char message[128]{};
+        const int tlsError = client.lastError(message, sizeof(message));
+        Serial.printf("Weather transport: TLS=%d (%s), free_heap=%u largest_block=%u\n",
+                      tlsError, message, ESP.getFreeHeap(),
+                      unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+      }
       http.end();
       continue;
     }

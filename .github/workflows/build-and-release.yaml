@@ -19,6 +19,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install platformio==6.2.0 pyyaml
+      - run: python tools/refresh_sendspin.py
       - run: tools/test.sh
       - run: pio run -e esp32-c6
       - run: python tools/package_web_flash.py .pio/build/esp32-c6 dist
@@ -27,6 +28,7 @@ jobs:
           name: esp32-c6-firmware
           path: |
             dist/*.bin
+            lib/Sendspin/UPSTREAM.md
             .pio/build/esp32-c6/bootloader.bin
             .pio/build/esp32-c6/partitions.bin
           if-no-files-found: error

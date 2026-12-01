@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -75,7 +76,8 @@ public:
     [[deprecated("override on_group_state(); removed in v0.11.0")]] virtual void on_group_update(
         const GroupUpdateObject& /*group*/) {}
 
-    /// @brief Called after a time sync burst completes with the Kalman filter error
+    /// @brief Called after a time sync burst completes, once the Kalman filter has a measurement,
+    /// with the filter's error
     virtual void on_time_sync_updated(float /*error*/) {}
 
     /// @brief Called when the library needs high-performance networking (e.g., disable WiFi
@@ -131,7 +133,8 @@ public:
     /// The connection usually stays open after this callback, so the server can re-activate
     /// pairing or resume normal operation on it (pairing.md "pair/abort"). It is closed for
     /// CONCURRENT_ATTEMPT, and closed without any further message for the UNKNOWN reported on a
-    /// pairing protocol error (a malformed or out-of-sequence pairing message).
+    /// protocol error during the attempt (a malformed message, or a pairing message out of
+    /// sequence).
     virtual void on_pairing_aborted(std::string_view /*server_id*/,
                                     SendspinPairAbortReason /*reason*/) {}
 
@@ -208,7 +211,7 @@ public:
 /// `SendspinClientConfig::pairing_psk` is unset.
 ///
 /// Re-entrancy: implementations must not call back into the library from inside
-/// load_blob/save_blob/commit. Every call is made from the middle of a library step that is
+/// read_blob/write_blob/commit. Every call is made from the middle of a library step that is
 /// part-way through updating the state the call is about. No internal lock is held across the
 /// call.
 ///
@@ -220,13 +223,11 @@ class SendspinPersistenceProvider {
 public:
     virtual ~SendspinPersistenceProvider() = default;
 
-    /// @brief Load the blob stored under key.
-    /// @return The bytes, or nullopt if absent.
-    virtual std::optional<std::vector<uint8_t>> load_blob(const std::string& /*key*/) {
-        return std::nullopt;
-    }
+    /// @brief Read the blob stored under key into out.
+    /// @return The stored length, or nullopt when absent or longer than out.
+    virtual std::optional<size_t> read_blob(std::string_view key, std::span<uint8_t> out);
 
-    /// @brief Persist bytes under key. Returning true means the write was accepted: stored, or
+    /// @brief Persist data under key. Returning true means the write was accepted: stored, or
     /// queued until the next commit(). Every blob the library writes has the fixed size its key's
     /// `persistence_keys` comment gives, so a provider may store each key as a fixed-size value.
     ///
@@ -239,15 +240,28 @@ public:
     /// it back at the next boot, silently making the revoked PSK valid again (the record is dropped
     /// from RAM either way).
     /// @return true on success, false on failure.
-    virtual bool save_blob(const std::string& /*key*/, const uint8_t* /*data*/, size_t /*len*/) {
+    virtual bool write_blob(std::string_view key, std::span<const uint8_t> data);
+
+    /// @brief Loads the blob stored under key; called only by the default read_blob()
+    /// @deprecated Override read_blob(); removed in v0.11.0.
+    [[deprecated(
+        "override read_blob(); removed in v0.11.0")]] virtual std::optional<std::vector<uint8_t>>
+    load_blob(const std::string& /*key*/) {
+        return std::nullopt;
+    }
+
+    /// @brief Persists bytes under key; called only by the default write_blob()
+    /// @deprecated Override write_blob(); removed in v0.11.0.
+    [[deprecated("override write_blob(); removed in v0.11.0")]] virtual bool save_blob(
+        const std::string& /*key*/, const uint8_t* /*data*/, size_t /*len*/) {
         return false;
     }
 
     /// @brief Make every write accepted so far durable. A provider that writes through in
-    /// save_blob() keeps the default. Called once after a batch of accepted writes that holds
+    /// write_blob() keeps the default. Called once after a batch of accepted writes that holds
     /// pairing material (`KEYPAIR`, `PAIRING_PSK`, or a record slot) and never for the other
     /// keys alone, so a queueing provider may batch those on its own schedule. A false return
-    /// is logged like a rejected save_blob(), not retried.
+    /// is logged like a rejected write_blob(), not retried.
     /// @return true when the accepted writes are durable.
     virtual bool commit() {
         return true;
@@ -300,8 +314,9 @@ struct PublishedServer;
  *
  * @code
  * struct MyPlayerListener : PlayerRoleListener {
- *     size_t on_audio_write(uint8_t* data, size_t len, uint32_t timeout_ms) override {
- *         return audio_output.write(data, len, timeout_ms);
+ *     size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& format,
+ *                            uint32_t timeout_ms) override {
+ *         return audio_output.write(pcm, format, timeout_ms);
  *     }
  * };
  *
@@ -712,10 +727,12 @@ public:
     /// nothing, not even the round-limit reset, and a cancel then a confirm starts a waiting
     /// attempt. Opens a pairing window (pairing.md "Pairing Window"): a gesture-gated attempt
     /// already waiting proceeds immediately; otherwise the window stands open for 5 minutes and
-    /// admits pairing attempts on one connection without a further gesture. It closes before
-    /// those 5 minutes are up when a pairing under it succeeds, when the connection it is bound
-    /// to is lost, after five attempts fail verification, or on cancel_pairing_window(). The
-    /// gesture also clears a standing dynamic-pairing-code round limit.
+    /// admits static-pairing-code attempts on one connection without a further gesture. It closes
+    /// before those 5 minutes are up when a pairing under it succeeds, when the connection it is
+    /// bound to is lost, after five attempts fail verification, or on cancel_pairing_window().
+    /// The gesture also clears a standing dynamic-pairing-code round limit unless an attempt is
+    /// already under way (one still withheld for this gesture is not); a dynamic attempt the
+    /// limit holds back waits for that gesture, not a standing window.
     void confirm_pairing_window();
 
     /// @brief Signals that the operator cancelled the pairing window.
@@ -826,6 +843,11 @@ private:
     ///         sent.
     bool send_controller_command(const ClientCommandControllerObject& cmd, uint16_t generation);
 #endif
+
+    /// @brief Calls `visit(impl, role)` with each added role's Impl and SendspinRole, in the
+    /// order player, controller, metadata, color, artwork, visualizer, source.
+    template <typename Visit>
+    void for_each_role(Visit&& visit) const;
 
     /// @brief The protocol-task half of a teardown: when `teardown_roles` covers every role, wipes
     /// the event ring, the pending group and time-sync slots, and the pairing notes other than a
@@ -975,10 +997,10 @@ private:
     /// @brief Sends the latest client/state snapshot to an admitted connection, with the role
     /// objects of the roles it owns. Protocol task only.
     ///
-    /// Nothing for a connection that is not admitted and operational. Held while the snapshot is
-    /// available and `conn` owns an active player or source with no clock sync yet
-    /// (AdmittedEntry::state_held); ConnectionManager::run_time_sync() sends it with the first
-    /// measurement.
+    /// Nothing for a connection that is not admitted and operational. Held while `conn` owns an
+    /// active player or source with no clock sync yet (AdmittedEntry::state_held; messaging.md
+    /// "Clock Synchronization", "stream/start"); ConnectionManager::run_time_sync() sends it with
+    /// the first measurement.
     void publish_client_state(SendspinConnection* conn);
 
     /// @brief Makes `snapshot` the client/state every admitted connection's is built from, and
@@ -1039,6 +1061,13 @@ private:
     /// @param removed_roles The roles the connection owned before the activation and no longer
     ///        does, as role_mask_bit() bits.
     void apply_role_removals(SendspinConnection* conn, uint16_t removed_roles);
+
+    /// @brief Ends the streams of the roles `conn` still owns after an activation dropped
+    /// 'playback' from it: the player's and the visualizer's, as the stream/end the server owed
+    /// ahead of the drop (messaging.md "server/activate") would, and the source's input stream
+    /// (roles/source/v1.md "Source command semantics"). Called by ConnectionManager after the
+    /// activation's role removals. Protocol task only.
+    void end_playback_streams(SendspinConnection* conn);
 
     /// @brief A server/activate was applied on `conn`, ending any re-handshake quiet window
     /// (connection.md "Re-handshake"): sends what the roles owed until then, the source's

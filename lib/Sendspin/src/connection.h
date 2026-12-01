@@ -201,7 +201,7 @@ public:
     /// "Noise_KKpsk2_25519_ChaChaPoly_SHA256"), or nullptr if none was set.
     /// Used to select the AEAD cipher for pairing.md "Wrapping" (see
     /// platform/crypto.h aead_cipher_name_from_noise_suite()).
-    virtual const char* get_noise_suite_name() const {
+    const char* get_noise_suite_name() const {
         return this->noise_suite_name_;
     }
 
@@ -311,7 +311,7 @@ public:
     std::optional<int64_t> claim_time_frame(int64_t client_transmitted);
 
     /// @brief Retires the client/time frame in flight, so a late reply to it is not claimed.
-    /// Protocol task (the burst's response timeout).
+    /// Protocol task (a time burst giving up on its message).
     void cancel_time_frame() {
         this->time_frame_tag_ = 0;
     }
@@ -337,7 +337,7 @@ public:
     /// block on a transport join; see close_transport_now()). The inbound gate is detached first,
     /// so nothing the peer sent after the failure is processed, and the protocol task reports the
     /// loss.
-    void close_silently(SendspinGoodbyeReason /*reason*/) {
+    void close_silently() {
         this->detach_inbound();
         this->close_transport_now();
     }
@@ -781,8 +781,7 @@ public:
     /// which detaches the inbound gate. The caller returns whichever of `message.item` and
     /// `complete.item` is still set after dispatch, NONE included.
     /// @param message The message as received.
-    /// @param complete Set to the complete message, if one exists; a single-frame empty JSON body
-    ///        sets it and returns NONE.
+    /// @param complete Set to the complete message, if one exists.
     /// @return What to dispatch @p complete as.
     InboundDispatch process_inbound_message(InboundMessage& message, InboundMessage& complete);
 
@@ -959,16 +958,17 @@ protected:
 
     /// @brief Chooses the destination for a complete message of `len` bytes. Transport thread.
     ///
-    /// An admitted connection receives straight into a ring item it acquires here, waiting up to
+    /// An empty message closes the connection in either admission state. An admitted connection
+    /// receives straight into a ring item it acquires here, waiting up to
     /// INBOUND_ACQUIRE_TIMEOUT_MS for room, and is closed with a warning when there is none,
     /// since a frame never decrypted leaves the Noise receive nonce behind; a message longer than
     /// INBOUND_MAX_MESSAGE_BYTES closes the connection, since no conforming peer sends one (the
     /// Noise layer fragments), and one longer than the ring takes
-    /// (InboundRing::max_message_bytes()) goes to route_to_fallback(), as does every message of
-    /// an unadmitted connection; one over InboundGate::PRE_ADMISSION_MESSAGE_BYTES first waits for
-    /// the message still pending to be consumed (it may be the one that admits the connection,
-    /// wait_until_writable()) and closes the connection if it is still unadmitted then. A
-    /// detached or unattached connection drops everything.
+    /// (InboundRing::max_message_bytes()) goes to route_to_fallback(), as does every non-empty
+    /// message of an unadmitted connection; one over InboundGate::PRE_ADMISSION_MESSAGE_BYTES first
+    /// waits for the message still pending to be consumed (it may be the one that admits the
+    /// connection, wait_until_writable()) and closes the connection if it is still unadmitted then.
+    /// A detached or unattached connection drops everything.
     InboundTarget route_inbound_message(size_t len, InboundKind kind);
 
     /// @brief Routes a complete message of `len` bytes to the fallback buffer, in order with the

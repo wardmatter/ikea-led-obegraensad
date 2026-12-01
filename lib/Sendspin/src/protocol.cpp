@@ -195,36 +195,30 @@ static bool decode_flac_codec_header(std::string_view encoded, FlacCodecHeader* 
 }
 
 static bool process_player_stream_object(const JsonObject player_object,
-                                         PlayerStreamPayload* player, bool require_all_fields) {
+                                         PlayerStreamPayload* player) {
     if (player == nullptr) {
         return false;
     }
-    ServerPlayerStreamObject* player_obj = &player->params;
-
-    if (require_all_fields) {
-        if (!player_object["bit_depth"].is<JsonVariant>() ||
-            !player_object["channels"].is<JsonVariant>() ||
-            !player_object["sample_rate"].is<JsonVariant>() ||
-            !player_object["codec"].is<JsonVariant>()) {
-            SS_LOGE(TAG, "Invalid player object: missing required fields");
-            return false;
-        }
-    }
+    PlayerStreamParams* player_obj = &player->params;
 
     if (player_object["codec"].is<JsonVariant>()) {
         auto codec = codec_format_from_string(player_object["codec"].as<std::string_view>());
         player_obj->codec = codec.value_or(SendspinCodecFormat::UNSUPPORTED);
     }
 
-    if (auto v = read_uint_field<uint32_t>(player_object["sample_rate"], "sample_rate")) {
+    // Zero is no rate, channel count or depth, though any depth passes for opus, which ignores it
+    // (roles/player/v1.md "stream/start player object"); a field left unset fails the section as
+    // incomplete.
+    if (auto v = read_uint_field<uint32_t>(player_object["sample_rate"], "sample_rate", 1U)) {
         player_obj->sample_rate = v;
     }
 
-    if (auto v = read_uint_field<uint8_t>(player_object["channels"], "channels")) {
+    if (auto v = read_uint_field<uint8_t>(player_object["channels"], "channels", uint8_t{1})) {
         player_obj->channels = v;
     }
 
-    if (auto v = read_uint_field<uint8_t>(player_object["bit_depth"], "bit_depth")) {
+    const uint8_t min_bit_depth = player_obj->codec == SendspinCodecFormat::OPUS ? 0 : 1;
+    if (auto v = read_uint_field<uint8_t>(player_object["bit_depth"], "bit_depth", min_bit_depth)) {
         player_obj->bit_depth = v;
     }
 
@@ -334,6 +328,10 @@ static void parse_color_field(JsonVariantConst var, const char* name,
 // ============================================================================
 
 // Message type determination
+
+bool has_message_envelope(JsonObject root) {
+    return root["type"].is<const char*>() && root["payload"].is<JsonObject>();
+}
 
 SendspinServerToClientMessageType determine_message_type(JsonObject root) {
     // Read in place with its length, so a type with an escaped NUL matches no name below.
@@ -878,7 +876,7 @@ static bool process_stream_start_player(JsonObject payload,
         return true;
     }
     PlayerStreamPayload& player_obj = player->emplace();
-    if (!process_player_stream_object(payload["player"], &player_obj, true)) {
+    if (!process_player_stream_object(payload["player"], &player_obj)) {
         return false;
     }
     if (!player_obj.params.is_complete()) {
@@ -1008,6 +1006,13 @@ bool process_stream_start_message(JsonObject root, EnumSet<SendspinRole> roles,
         stream_msg->player.reset();
         stream_msg->artwork.reset();
         stream_msg->visualizer.reset();
+        for (const auto& [role, section] : {std::pair{SendspinRole::PLAYER, "player"},
+                                            std::pair{SendspinRole::ARTWORK, "artwork"},
+                                            std::pair{SendspinRole::VISUALIZER, "visualizer"}}) {
+            if (roles.contains(role) && payload[section].is<JsonObject>()) {
+                stream_msg->rejected_roles.insert(role);
+            }
+        }
     }
     return valid;
 }
@@ -1023,6 +1028,13 @@ bool process_stream_clear_message(JsonObject root, StreamClearMessage* clear_msg
     if (clear_msg == nullptr) {
         return true;
     }
+    const JsonVariantConst from = root["payload"]["from_timestamp"];
+    if (!from.isNull() && !from.is<int64_t>()) {
+        SS_LOGE(TAG, "Invalid stream/clear message: from_timestamp is not an integer");
+        return false;
+    }
+    clear_msg->from_timestamp =
+        from.isNull() ? std::nullopt : std::optional<int64_t>(from.as<int64_t>());
     return read_stream_roles(root["payload"]["roles"], "stream/clear", &clear_msg->roles);
 }
 

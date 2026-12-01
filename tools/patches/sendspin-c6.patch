@@ -1,0 +1,72 @@
+--- a/src/esp/ws_server.cpp
++++ b/src/esp/ws_server.cpp
+@@ -182,6 +182,33 @@
+     if (this->server_ == nullptr) {
+         return UINT32_MAX;
+     }
++
++#ifndef CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT
++    // Arduino's prebuilt IDF 5.5.5 omits the post-handshake callback while also
++    // skipping the upgrade GET handler. Check on the httpd task, where session
++    // lookup and delivery cannot race socket teardown or descriptor reuse.
++    bool pending_upgrade;
++    {
++        std::lock_guard<std::mutex> lock(this->pending_mutex_);
++        pending_upgrade = !this->pending_.empty();
++    }
++    if (pending_upgrade) {
++        httpd_queue_work(this->server_, [](void* context) {
++            auto* server = static_cast<SendspinWsServer*>(context);
++            std::array<int, MAX_SESSIONS> upgraded{};
++            size_t count = 0;
++            {
++                std::lock_guard<std::mutex> lock(server->pending_mutex_);
++                for (const auto& pending : server->pending_) {
++                    if (httpd_ws_get_fd_info(server->server_, pending.sockfd) == HTTPD_WS_CLIENT_WEBSOCKET) {
++                        upgraded[count++] = pending.sockfd;
++                    }
++                }
++            }
++            for (size_t i = 0; i < count; ++i) server->deliver_upgraded(upgraded[i]);
++        }, this);
++    }
++#endif
+ 
+     // Pure age-based reap: any session still undelivered past the deadline is closed. Sparing
+     // "upgraded but undelivered" sessions would turn a broken post-handshake callback into a
+@@ -211,6 +238,9 @@
+             }
+         }
+         if (expired == nullptr) {
++#ifndef CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT
++            if (next_due_us != INT64_MAX) return std::min<uint32_t>(10, ms_until(next_due_us, now_us));
++#endif
+             return next_due_us == INT64_MAX ? UINT32_MAX : ms_until(next_due_us, now_us);
+         }
+         SS_LOGW(TAG, "Session did not complete a WebSocket upgrade within %d s, closing",
+@@ -378,6 +408,11 @@
+     SendspinWsServer* server =
+         static_cast<SendspinWsServer*>(httpd_get_global_user_ctx(req->handle));
+ 
++#ifndef CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT
++    // An eager peer can send its first frame before the queued upgrade check.
++    if (server != nullptr) server->deliver_upgraded(sockfd);
++#endif
++
+     // Upgrade GET: the sole upgrade signal on every IDF version (see start()). Frames are
+     // processed strictly after this request cycle on the same httpd task, so delivery always
+     // precedes the first frame.
+--- a/src/inbound_ring.h
++++ b/src/inbound_ring.h
+@@ -1092,7 +1092,11 @@
+ /// arenas), plus the AEAD tag. A longer one still arrives, through the connection's fallback
+ /// buffer (see InboundRing::max_message_bytes()).
+ static constexpr size_t INBOUND_JSON_MESSAGE_BYTES =
++#ifdef SENDSPIN_RESIDENT_JSON_BYTES
++    SENDSPIN_RESIDENT_JSON_BYTES + AEAD_TAG_SIZE;
++#else
+     MAX_PRE_ADMISSION_REASSEMBLED_MESSAGE_BYTES + AEAD_TAG_SIZE;
++#endif
+ 
+ /// @brief The longest message a role that holds ring items can be sent, from the buffer_capacity
+ /// it advertises: the server sends no message longer than that, since it counts each whole

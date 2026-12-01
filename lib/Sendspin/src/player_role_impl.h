@@ -74,7 +74,7 @@ struct PlayerRole::Impl : RoleTeardown {
     // ========================================
 
     struct EventState {
-        GenerationSlot<ServerPlayerStreamObject> stream_params_slot;
+        GenerationSlot<PlayerStreamParams> stream_params_slot;
         GenerationSlot<ServerCommandMessage> command_slot;
         /// Written by the sync task each time it returns to idle from a stream it was running or
         /// about to run, so a STREAM_END the drain holds for the sync task to go idle is
@@ -108,10 +108,17 @@ struct PlayerRole::Impl : RoleTeardown {
     /// @brief Hands an audio chunk to the sync task: by its ring item when it has one (clearing
     /// `message.item`), otherwise copied into an item the protocol task acquires.
     /// @param message The decrypted chunk; `data` points at its message type byte.
-    void handle_binary(InboundMessage& message);
+    /// @param takes_audio Whether the adopted client/state snapshot reports the client available
+    /// and the connection declares 'playback'; otherwise the chunk is discarded.
+    /// @return false when the message is a protocol error per roles/player/v1.md "Audio Chunks
+    /// (Binary)" and the caller must close the connection; true when handed over or discarded.
+    bool handle_binary(InboundMessage& message, bool takes_audio);
     void handle_stream_start(const PlayerStreamPayload& player);
     void handle_stream_end() const;
     void handle_stream_clear();
+    /// @brief A stream/clear with from_timestamp: discards the audio at or after `from_us` and
+    /// keeps the earlier audio playing.
+    void handle_stream_clear_from(int64_t from_us) const;
     void handle_server_command(const ServerCommandMessage& cmd) const;
     /// @brief Holds a PLAYER_STREAM event (code: PlayerStreamCallbackType; serial: a STREAM_START's
     /// stream ordinal) in awaiting_sync_idle_events. Main loop.
@@ -178,7 +185,14 @@ struct PlayerRole::Impl : RoleTeardown {
 
     // Struct fields
     PlayerRoleConfig config;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    /// The deprecated get_current_stream_params() form of the latest STREAM_START's params. Main
+    /// loop only.
     ServerPlayerStreamObject current_stream_params{};
+#pragma GCC diagnostic pop
+    /// The stream the latest STREAM_START announced (stream_info()). Main loop only.
+    PlayerStreamInfo stream_info{};
     std::vector<InboxEvent> awaiting_sync_idle_events;
 
     // Pointer fields

@@ -165,6 +165,11 @@ struct SendspinApplicationRole {
     std::optional<std::string> support_json{};
 };
 
+// The implicit copy and move members touch the deprecated time_burst_response_timeout_ms; only a
+// consumer's own use of it should warn.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
 /// @brief Configuration for a SendspinClient instance
 /// Filled in by the platform (e.g., ESPHome) before calling start()
 struct SendspinClientConfig {
@@ -172,8 +177,10 @@ struct SendspinClientConfig {
     // keypair (client_id = base64url(public_key)), generated on first boot and persisted via
     // SendspinPersistenceProvider. Read it back via SendspinClient::client_id() after
     // start().
-    std::string name;  ///< Friendly display name
+    /// @brief Friendly display name; start() cuts it to the 64 bytes of UTF-8 client/hello allows
+    std::string name;
 
+    // start() cuts each of these three the same way
     std::optional<std::string> product_name{};  ///< Device product name (optional)
     std::optional<std::string> manufacturer{};  ///< Manufacturer name, e.g., "ESPHome" (optional)
     std::optional<std::string> software_version{};  ///< Software version string (optional)
@@ -321,22 +328,36 @@ struct SendspinClientConfig {
     /// @brief Maximum simultaneous inbound connections, clamped to 7 on ESP
     uint8_t server_max_connections{DEFAULT_SERVER_MAX_CONNECTIONS};
 
-    static constexpr int64_t DEFAULT_BURST_INTERVAL_MS = 10000;  ///< Default ms between bursts
-    static constexpr int64_t DEFAULT_BURST_TIMEOUT_MS = 10000;   ///< Default burst timeout ms
-
-    static constexpr uint8_t DEFAULT_BURST_SIZE = 8;  ///< Default messages per time sync burst
+    /// @brief messaging.md "Clock Synchronization": the fewest messages a burst may hold; start()
+    /// refuses a smaller time_burst_size
+    static constexpr uint8_t MIN_BURST_SIZE = 8;
+    /// @brief messaging.md "Clock Synchronization": the furthest apart consecutive bursts may start
+    static constexpr int64_t MAX_BURST_SPACING_MS = 10000;
+    /// @brief The longest time_burst_interval_ms start() accepts: a second under
+    /// MAX_BURST_SPACING_MS for the main loop's high-performance grant, which a burst's first
+    /// message waits for
+    static constexpr int64_t MAX_BURST_INTERVAL_MS = MAX_BURST_SPACING_MS - 1000;
+    /// @brief Default ms from one burst's start to the next's
+    static constexpr int64_t DEFAULT_BURST_INTERVAL_MS = MAX_BURST_INTERVAL_MS;
+    /// @deprecated Ignored with time_burst_response_timeout_ms. Removed in v0.11.0.
+    [[deprecated(
+        "ignored; removed in v0.11.0")]] static constexpr int64_t DEFAULT_BURST_TIMEOUT_MS = 10000;
+    static constexpr uint8_t DEFAULT_BURST_SIZE = MIN_BURST_SIZE;  ///< Default messages per burst
 
     uint8_t time_burst_size{DEFAULT_BURST_SIZE};  ///< Number of messages per time sync burst
-    int64_t time_burst_interval_ms{DEFAULT_BURST_INTERVAL_MS};  ///< Milliseconds between bursts
-    int64_t time_burst_response_timeout_ms{
-        DEFAULT_BURST_TIMEOUT_MS};  ///< Milliseconds before a burst message times out
+    /// Milliseconds from one burst's start to the next's, which also sets how long each message
+    /// waits for its reply (at most time_burst_interval_ms / (time_burst_size + 1))
+    int64_t time_burst_interval_ms{DEFAULT_BURST_INTERVAL_MS};
+    /// @deprecated Ignored; see time_burst_interval_ms. Removed in v0.11.0.
+    [[deprecated("ignored; delete the assignment, removed in v0.11.0")]]
+    int64_t time_burst_response_timeout_ms{0};
 
     static constexpr int64_t MAX_LIVENESS_TIMEOUT_MS = 30LL * 60 * 1000;  ///< Liveness timeout cap
 
     /// @brief Milliseconds of inbound silence before the established connection is dropped as
-    /// dead. Unset derives it from the time burst settings, tolerating two consecutive unanswered
-    /// time messages (60000 with the defaults); 0 disables. Set or derived, it is capped at
-    /// MAX_LIVENESS_TIMEOUT_MS.
+    /// dead. Unset is three times MAX_BURST_SPACING_MS (30000), tolerating two consecutive time
+    /// bursts with no reply at any interval start() accepts; 0 disables. Set or derived, it is
+    /// capped at MAX_LIVENESS_TIMEOUT_MS.
     std::optional<int64_t> liveness_timeout_ms{};
 
     /// @brief Memory placement for the shared inbound ring every admitted connection receives
@@ -381,6 +402,8 @@ struct SendspinClientConfig {
 #endif
 };
 
+#pragma GCC diagnostic pop
+
 // ============================================================================
 // Player config types
 // ============================================================================
@@ -404,12 +427,8 @@ struct AudioSupportedFormatObject {
 /// @brief Configuration for the player role
 struct PlayerRoleConfig {
     static constexpr size_t DEFAULT_AUDIO_BUFFER_CAPACITY = 1000000U;  ///< ~1MB default buffer
-    /// @brief Formats the player supports, in priority order (the first is preferred).
-    ///
-    /// Must list at least one flac or pcm entry: those are the codecs every server supports, and a
-    /// player is not told which others a server has (roles/player/v1.md "client/hello player@v1
-    /// support object"). Opus may be listed in addition, but only in a build with the Opus decoder
-    /// (SENDSPIN_ENABLE_OPUS, on by default). SendspinClient::start() fails and logs otherwise.
+    /// @brief Formats the player supports, in priority order (the first is preferred); start()
+    /// checks them and stream/start must name one (docs/integration-guide.md, PlayerRoleConfig).
     std::vector<AudioSupportedFormatObject> audio_formats{};
     /// @brief Bytes of the shared inbound ring the player may hold as encoded audio: its quota,
     /// which the ring is sized to include. The client advertises the two thirds of it that hold
@@ -418,6 +437,7 @@ struct PlayerRoleConfig {
     /// fits.
     size_t audio_buffer_capacity{DEFAULT_AUDIO_BUFFER_CAPACITY};
     int32_t fixed_delay_us{0};
+    /// @brief Output delay used until one is persisted, clamped to 5000 like update_output_delay()
     uint16_t initial_output_delay_ms{0};
 
     /// @brief Default extra silence (ms) inserted at stream start for decode-pipeline headroom
@@ -453,7 +473,9 @@ struct PlayerRoleConfig {
     /// client/state player object, measured from the server's transmission of a stream/start or
     /// stream/clear to the playback timestamp of the first chunk that can be played in full
     /// (roles/player/v1.md "client/state player object"). The server treats it as a hint and may
-    /// give less.
+    /// give less, except for a stream/clear with from_timestamp; while a stream runs it must also
+    /// cover the audio the output holds past on_audio_output() (roles/player/v1.md "Timing
+    /// parameters").
     ///
     /// Unset reports `pipeline_lead_time_ms(extra_startup_silence_ms)`, so raising the startup
     /// silence raises the lead the server gives. Set it to cover an output whose own startup
@@ -471,7 +493,8 @@ struct PlayerRoleConfig {
     /// a stream to absorb network jitter and decode timing variance
     /// (roles/player/v1.md "client/state player object"). Mostly relevant for live streams, where
     /// the server has little audio in hand. The audio it represents must fit
-    /// `audio_buffer_capacity` at the highest-bitrate format in `audio_formats`.
+    /// `audio_buffer_capacity` at the highest-bitrate format in `audio_formats`. At most 5000;
+    /// start() fails and logs over it.
     uint16_t min_buffer_ms{DEFAULT_MIN_BUFFER_MS};
 
     bool psram_stack{false};  ///< Allocate sync task stack in PSRAM (ESP-IDF only)

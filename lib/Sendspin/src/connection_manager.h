@@ -75,12 +75,12 @@ static constexpr double REPROVE_TIMEOUT_S = NURSERY_ESTABLISH_TIMEOUT_S;
 
 /// @brief Timeout in microseconds (derived from REPROVE_TIMEOUT_S).
 static constexpr int64_t REPROVE_TIMEOUT_US = seconds_to_us(REPROVE_TIMEOUT_S);
-/// @brief Consecutive unanswered client/time messages the derived liveness timeout tolerates.
+/// @brief Consecutive time bursts with no reply the derived liveness timeout tolerates.
 static constexpr int64_t LIVENESS_TOLERATED_MISSES = 2;
 
-/// @brief Returns config.liveness_timeout_ms or, if unset, a timeout derived from the time burst
-/// settings that outlasts LIVENESS_TOLERATED_MISSES consecutive unanswered time messages by at
-/// least one response timeout; either is capped at SendspinClientConfig::MAX_LIVENESS_TIMEOUT_MS.
+/// @brief Returns config.liveness_timeout_ms or, if unset, LIVENESS_TOLERATED_MISSES + 1 times
+/// SendspinClientConfig::MAX_BURST_SPACING_MS, whatever the configured burst cadence; either is
+/// capped at SendspinClientConfig::MAX_LIVENESS_TIMEOUT_MS.
 /// @param config The client configuration.
 /// @return Timeout in milliseconds; 0 or negative disables the check.
 int64_t resolve_liveness_timeout_ms(const SendspinClientConfig& config);
@@ -135,8 +135,8 @@ struct AdmittedEntry {
     /// SendspinClient::publish_client_state()).
     bool state_held{false};
     /// This connection's time burst holds a high-performance request: from the tick its burst
-    /// came due until the burst completes or the connection leaves the slot. The burst sends
-    /// nothing until the main loop has granted the request (see run_time_sync()).
+    /// came due until no burst runs once it is granted, or the connection leaves the slot. The
+    /// burst sends nothing until the main loop has granted the request (see run_time_sync()).
     bool high_performance_held{false};
 };
 
@@ -282,6 +282,9 @@ public:
     ///   that has it active until that connection's next activation.
     /// - An activation that adds a role another admitted connection owns never claims or
     ///   arbitrates for it (claimable_roles() simply leaves it out).
+    /// - open_pairing_window() skips the round-count reset while any connection's attempt is under
+    ///   way, yet still starts another connection's held-back dynamic attempt, which then runs at
+    ///   the standing round limit.
     /// - The socket budget: GRACEFUL_SOCKETS in start(), the default server_max_connections, and
     ///   the MAX_OPEN_CONNECTIONS < RecordStore::MIN_MAX_RECORDS static_assert below.
     static constexpr size_t MAX_ADMITTED = 1;
@@ -459,8 +462,8 @@ public:
     /// @brief Opens the pairing window (SendspinClient::confirm_pairing_window(), the operator
     /// gesture). If an attempt is already waiting in AWAIT_PAIRING_WINDOW, the window admits it
     /// immediately; otherwise it stands open for WINDOW_LIFETIME_US (5 minutes) awaiting a
-    /// pairing activate. The gesture is also the deliberate operator action that clears a
-    /// standing round limit (pairing.md "Rounds").
+    /// pairing activate. Made at a standing round limit with no attempt under way, the gesture
+    /// also resets the round count (pairing.md "Rounds").
     void open_pairing_window();
 
     /// @brief Closes the pairing window (SendspinClient::cancel_pairing_window()).
@@ -488,6 +491,10 @@ public:
 
     /// @brief Advances the pairing-code state machine of an admitted connection.
     void on_pairing_message(SendspinConnection* conn, const ServerPairingMessage& message);
+
+    /// @brief Closes a connection that sent a malformed message, silently; a pairing attempt it
+    /// ends is reported as UNKNOWN.
+    void close_on_malformed_message(SendspinConnection* conn);
 
     /// @brief Records a completed pairing: the server/pair-finalize handler stored the long-term
     /// record for `conn`. Closes the pairing window the attempt ran under and queues on_paired.
@@ -533,8 +540,9 @@ public:
     /// @brief Drives each admitted, operational connection's time burst: requests the
     /// high-performance hold when a burst comes due and sends its first client/time only once the
     /// main loop has granted that request (SendspinClient::high_performance_granted()), releases
-    /// the hold when the burst completes without waiting for anything, reports a completed
-    /// burst's filter error to the main loop, and sends a client/state that waited for the clock
+    /// the hold, waiting for nothing, once no burst runs, reports a completed
+    /// burst's filter error to the main loop once the filter has a measurement, and sends a
+    /// client/state that waited for the clock
     /// @return Milliseconds until the earliest burst is due, or ProtocolTask::NO_DEADLINE; a
     ///         burst waiting for its grant adds no deadline, since the grant wakes the task.
     uint32_t run_time_sync();

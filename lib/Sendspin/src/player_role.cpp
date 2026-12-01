@@ -20,6 +20,7 @@
 #include "sendspin/client.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -27,10 +28,13 @@
 static const char* const TAG = "sendspin.player";
 
 /// @brief Reads the output-delay blob (persistence_keys::OUTPUT_DELAY): a native uint16_t.
-/// @return The stored value, or nullopt when the blob is not OUTPUT_DELAY_SIZE bytes.
-static std::optional<uint16_t> parse_output_delay_blob(const std::vector<uint8_t>& blob) {
+/// @return The stored value, or nullopt when the blob is absent or not OUTPUT_DELAY_SIZE bytes.
+static std::optional<uint16_t> read_output_delay_blob(
+    sendspin::SendspinPersistenceProvider& provider) {
     static_assert(sendspin::persistence_keys::OUTPUT_DELAY_SIZE == sizeof(uint16_t));
-    if (blob.size() != sendspin::persistence_keys::OUTPUT_DELAY_SIZE) {
+    std::array<uint8_t, sendspin::persistence_keys::OUTPUT_DELAY_SIZE> blob{};
+    if (provider.read_blob(sendspin::persistence_keys::OUTPUT_DELAY, blob) !=
+        sendspin::persistence_keys::OUTPUT_DELAY_SIZE) {
         return std::nullopt;
     }
     uint16_t value = 0;
@@ -44,9 +48,12 @@ static constexpr size_t BINARY_SEND_AHEAD_SIZE = 4;
 /// @brief Bytes an audio chunk spends on its header, after the message type byte.
 static constexpr size_t AUDIO_CHUNK_HEADER_SIZE =
     sendspin::BINARY_TIMESTAMP_SIZE + BINARY_SEND_AHEAD_SIZE;
-/// @brief Upper bound on the output delay, per roles/player/v1.md "Output delay": clients MUST
-/// clamp output_delay_ms to the range 0-5000.
+/// @brief Upper bound on output_delay_ms, which roles/player/v1.md "client/state player object"
+/// limits to 0-5000
 static constexpr uint16_t MAX_OUTPUT_DELAY_MS = 5000U;
+/// @brief Upper bound on min_buffer_ms, which roles/player/v1.md "client/state player object"
+/// limits to 0-5000
+static constexpr uint16_t MAX_MIN_BUFFER_MS = 5000U;
 /// @brief Offset of an audio chunk's encoded frame in its plaintext: the message type byte, then
 /// the chunk header.
 static constexpr size_t AUDIO_FRAME_OFFSET = 1 + AUDIO_CHUNK_HEADER_SIZE;
@@ -100,11 +107,21 @@ namespace sendspin {
 /// roles/player/v1.md "client/hello player@v1 support object" requires supported_formats to be a
 /// non-empty list in which the player lists either flac or pcm, since those are the two codecs
 /// every server supports and a player is not told which others a server has. Opus may be listed
-/// only when this build decodes it (SENDSPIN_ENABLE_OPUS).
+/// only when this build decodes it (SENDSPIN_ENABLE_OPUS). Every entry has channels and a sample
+/// rate, and a pcm or flac entry a bit depth of 1 to 32, since a stream/start may name only a
+/// listed format.
 static bool audio_formats_valid(const std::vector<AudioSupportedFormatObject>& formats) {
     bool has_baseline = false;
     bool has_opus = false;
     for (const auto& format : formats) {
+        if (format.channels == 0 || format.sample_rate == 0 ||
+            (format.codec != SendspinCodecFormat::OPUS &&
+             (format.bit_depth == 0 || format.bit_depth > 32))) {
+            SS_LOGE(TAG,
+                    "audio_formats has an entry with a zero channel count or sample rate, or a "
+                    "bit depth outside 1 to 32");
+            return false;
+        }
         if (format.codec == SendspinCodecFormat::FLAC || format.codec == SendspinCodecFormat::PCM) {
             has_baseline = true;
         } else if (format.codec == SendspinCodecFormat::OPUS) {
@@ -123,6 +140,31 @@ static bool audio_formats_valid(const std::vector<AudioSupportedFormatObject>& f
     return true;
 }
 
+/// @brief Whether `params` is one of `formats`: roles/player/v1.md "stream/start player object"
+/// allows only a format the player listed, its bit_depth ignored for opus
+static bool format_advertised(const std::vector<AudioSupportedFormatObject>& formats,
+                              const PlayerStreamParams& params) {
+    return std::any_of(formats.begin(), formats.end(), [&](const AudioSupportedFormatObject& f) {
+        return f.codec == params.codec && f.channels == params.channels &&
+               f.sample_rate == params.sample_rate &&
+               (f.codec == SendspinCodecFormat::OPUS || f.bit_depth == params.bit_depth);
+    });
+}
+
+/// @brief Whether a FLAC codec header's STREAMINFO describes `params`: the same sample rate and
+/// channels, and a bit depth equal to bit_depth or filling it as each write's container depth (a
+/// 20-bit stream announced as 24)
+static bool flac_header_describes(const FlacCodecHeader& header, const PlayerStreamParams& params) {
+    // RFC 9639 section 8.2 "Streaminfo", after "fLaC" and the 4-byte block header: the sample rate
+    // is the 20 bits from byte 18, then 3 bits of channels - 1 and 5 bits of bits per sample - 1.
+    const uint32_t sample_rate = (static_cast<uint32_t>(header[18]) << 12) |
+                                 (static_cast<uint32_t>(header[19]) << 4) | (header[20] >> 4);
+    const uint32_t channels = ((header[20] >> 1) & 0x07U) + 1;
+    const uint32_t bits = (((header[20] & 0x01U) << 4) | (header[21] >> 4)) + 1;
+    return params.sample_rate == sample_rate && params.channels == channels &&
+           (params.bit_depth == bits || params.bit_depth == (bits + 7) / 8 * 8);
+}
+
 // ============================================================================
 // Impl constructor / destructor
 // ============================================================================
@@ -138,6 +180,20 @@ PlayerRole::Impl::~Impl() {
     // External callbacks (e.g., PortAudio) may still call notify_audio_played() on another thread,
     // so the sync task must be stopped while it's still valid.
     this->sync_task.reset();
+}
+
+// ============================================================================
+// PlayerRoleListener
+// ============================================================================
+
+size_t PlayerRoleListener::on_audio_output(std::span<const uint8_t> pcm,
+                                           const AudioFormat& /*format*/, uint32_t timeout_ms) {
+    // The sync task writes from its decode buffer and its silence scratch, both mutable storage,
+    // so handing the deprecated form a pointer with const cast away is defined.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    return this->on_audio_write(const_cast<uint8_t*>(pcm.data()), pcm.size(), timeout_ms);
+#pragma GCC diagnostic pop
 }
 
 // ============================================================================
@@ -186,9 +242,19 @@ void PlayerRole::set_mute_adjustable(bool adjustable) {
     this->impl_->client->publish_state();
 }
 
+std::optional<PlayerStreamInfo> PlayerRole::stream_info() const {
+    if (!this->impl_->stream_active) {
+        return std::nullopt;
+    }
+    return this->impl_->stream_info;
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 const ServerPlayerStreamObject& PlayerRole::get_current_stream_params() const {
     return this->impl_->current_stream_params;
 }
+#pragma GCC diagnostic pop
 
 bool PlayerRole::get_muted() const {
     return this->impl_->muted;
@@ -242,6 +308,11 @@ void PlayerRole::Impl::attach_inbox(Inbox& inbox) {
 
 bool PlayerRole::Impl::start(SendspinPersistenceProvider* persistence, InboundRing* ring) {
     if (!audio_formats_valid(this->config.audio_formats)) {
+        return false;
+    }
+    if (this->config.min_buffer_ms > MAX_MIN_BUFFER_MS) {
+        SS_LOGE(TAG, "min_buffer_ms %u is over the %u roles/player/v1.md allows",
+                this->config.min_buffer_ms, MAX_MIN_BUFFER_MS);
         return false;
     }
 
@@ -337,24 +408,32 @@ std::optional<AudioChunk> PlayerRole::Impl::parse_audio_chunk(const uint8_t* dat
                       .audio_len = len - AUDIO_CHUNK_HEADER_SIZE};
 }
 
-SS_HOT void PlayerRole::Impl::handle_binary(InboundMessage& message) {
+SS_HOT bool PlayerRole::Impl::handle_binary(InboundMessage& message, bool takes_audio) {
     const uint32_t generation = this->cleanup_generation.load(std::memory_order_acquire);
+    // roles/player/v1.md "Audio Chunks (Binary)": a message shorter than its header is a protocol
+    // error, so this runs ahead of the discards below (messaging.md "Communication": a discarded
+    // payload still gets the role's required message checks).
+    auto chunk = parse_audio_chunk(message.data + 1, message.len - 1);
+    if (!chunk.has_value()) {
+        return false;
+    }
+    if (!takes_audio) {
+        // Audio is discarded while the client is unavailable (roles/player/v1.md "Audio Chunks
+        // (Binary)") and on a connection without 'playback' (messaging.md "stream/start").
+        SS_LOGV(TAG, "Discarding audio chunk while unavailable or without playback");
+        return true;
+    }
     InboundConsumer& inbound = this->sync_task->inbound();
     if (inbound.ring() == nullptr) {
         // Verbose on the per-chunk path: start() already warned once.
         SS_LOGV(TAG, "Discarding audio chunk: the sync task is not running");
-        return;
-    }
-    auto chunk = parse_audio_chunk(message.data + 1, message.len - 1);
-    if (!chunk.has_value()) {
-        inbound.note_drop(InboundConsumer::DropReason::TOO_SHORT);
-        return;
+        return true;
     }
     if (chunk->audio_len == 0) {
         // A complete header carrying no frame is nothing to decode. Verbose because this is the
         // per-chunk path.
         SS_LOGV(TAG, "Audio chunk carries no encoded frame");
-        return;
+        return true;
     }
     // roles/player/v1.md "client/hello player@v1 support object": the server keeps the
     // advertised buffer_capacity, which the quota covers at the smallest chunk size.
@@ -364,10 +443,11 @@ SS_HOT void PlayerRole::Impl::handle_binary(InboundMessage& message) {
                                 .type = CHUNK_TYPE_ENCODED_AUDIO,
                                 .data_offset = AUDIO_FRAME_OFFSET},
                                generation);
+    return true;
 }
 
 void PlayerRole::Impl::handle_stream_start(const PlayerStreamPayload& player) {
-    ServerPlayerStreamObject player_obj = player.params;
+    PlayerStreamParams player_obj = player.params;
     const uint32_t generation = this->cleanup_generation.load(std::memory_order_acquire);
     bool header_sent = false;
     // Numbers the codec header and the STREAM_START, so the sync task starts the stream only on
@@ -377,12 +457,18 @@ void PlayerRole::Impl::handle_stream_start(const PlayerStreamPayload& player) {
     if (!player_obj.bit_depth.has_value() || !player_obj.channels.has_value() ||
         !player_obj.sample_rate.has_value() || !player_obj.codec.has_value()) {
         SS_LOGE(TAG, "Stream start message missing required audio parameters");
+    } else if (!format_advertised(this->config.audio_formats, player_obj)) {
+        SS_LOGE(TAG,
+                "Stream start format %s %" PRIu32 " Hz %" PRIu8 " ch %" PRIu8
+                "-bit is not one the player advertised",
+                to_cstr(*player_obj.codec), *player_obj.sample_rate, *player_obj.channels,
+                *player_obj.bit_depth);
     } else {
         auto codec = player_obj.codec.value();
         if (codec == SendspinCodecFormat::OPUS) {
-            // The codec header below and the params the consumer configures its output from both
-            // carry the depth the decoder writes, not stream/start's bit_depth, which is ignored
-            // for opus (roles/player/v1.md "stream/start player object").
+            // The codec header below, which sets the format of every write, and the deprecated
+            // stream params both carry the depth the decoder writes, not stream/start's bit_depth,
+            // which is ignored for opus (roles/player/v1.md "stream/start player object").
             player_obj.bit_depth = OPUS_DECODED_BITS_PER_SAMPLE;
         }
 
@@ -409,6 +495,10 @@ void PlayerRole::Impl::handle_stream_start(const PlayerStreamPayload& player) {
         } else if (codec == SendspinCodecFormat::FLAC) {
             if (!player.flac_header.has_value()) {
                 SS_LOGE(TAG, "FLAC codec header missing");
+            } else if (!flac_header_describes(*player.flac_header, player_obj)) {
+                // The decoder takes its format from STREAMINFO, so a header that disagrees with the
+                // listed format the message names would hand the sink an unlisted one.
+                SS_LOGE(TAG, "FLAC codec header does not describe the stream/start format");
             } else {
                 header_sent = this->sync_task->inbound().hand_local(
                     player.flac_header->data(), FLAC_CODEC_HEADER_BYTES,
@@ -438,7 +528,7 @@ void PlayerRole::Impl::handle_stream_start(const PlayerStreamPayload& player) {
     // high_performance_requested_for_playback main-thread-only. Both carry `generation`, so a
     // teardown that runs before the drain takes them leaves a START the drain discards and params
     // it never applies (see drain_events()).
-    this->event_state->stream_params_slot.write(ServerPlayerStreamObject{player_obj}, generation);
+    this->event_state->stream_params_slot.write(PlayerStreamParams{player_obj}, generation);
     this->enqueue_stream_event(PlayerStreamCallbackType::STREAM_START, generation, ordinal);
 }
 
@@ -473,6 +563,20 @@ void PlayerRole::Impl::handle_stream_clear() {
         // so new audio may be discarded along with the old.
         SS_LOGW(TAG, "Failed to append stream/clear marker; seek boundary may be imprecise");
     }
+}
+
+void PlayerRole::Impl::handle_stream_clear_from(int64_t from_us) const {
+    // roles/player/v1.md "stream/clear player": only the chunks at or after the cut go, and they
+    // count as never sent, so returning them releases their charge before the server refills.
+    // Codec headers stay listed: the clear does not change the stream's format.
+    const size_t discarded =
+        this->sync_task->inbound().discard_from(from_us, [](void* item, int64_t cut) {
+            return SyncTask::chunk_type(item) == CHUNK_TYPE_ENCODED_AUDIO &&
+                   SyncTask::server_timestamp(item) >= cut;
+        });
+    SS_LOGD(TAG, "Stream clear from %" PRId64 ": discarded %zu chunks", from_us, discarded);
+    // The chunk the sync task already took is judged against the same cut there.
+    this->sync_task->signal_stream_cut();
 }
 
 void PlayerRole::Impl::handle_server_command(const ServerCommandMessage& cmd) const {
@@ -603,11 +707,21 @@ void PlayerRole::Impl::drain_events() {
                     }
                     // The params handle_stream_start() wrote with this START, taken under the
                     // START's own stamp: params a later teardown's next stream wrote while a
-                    // callback above ran stay pending for that stream's START.
-                    ServerPlayerStreamObject stream_params;
+                    // callback above ran stay pending for that stream's START. A START left without
+                    // its own params keeps the previous ones.
+                    PlayerStreamParams stream_params;
                     if (this->event_state->stream_params_slot.take_stamped(stream_params,
                                                                            event.epoch)) {
-                        this->current_stream_params = stream_params;
+                        this->current_stream_params.codec = stream_params.codec;
+                        this->current_stream_params.sample_rate = stream_params.sample_rate;
+                        this->current_stream_params.channels = stream_params.channels;
+                        this->current_stream_params.bit_depth = stream_params.bit_depth;
+                        // Complete: handle_stream_start() writes only params it handed on
+                        this->stream_info = {
+                            .codec = stream_params.codec.value_or(SendspinCodecFormat{}),
+                            .sample_rate = stream_params.sample_rate.value_or(0),
+                            .channels = stream_params.channels.value_or(0),
+                            .bit_depth = stream_params.bit_depth.value_or(0)};
                     }
                     this->stream_active = true;
                     if (this->listener) {
@@ -690,21 +804,8 @@ void PlayerRole::Impl::enqueue_stream_event(PlayerStreamCallbackType event, uint
 }
 
 void PlayerRole::Impl::load_output_delay() {
-    if (!this->persistence) {
-        // No persistence provider - use initial value from config
-        if (this->config.initial_output_delay_ms > 0) {
-            this->output_delay_ms.store(this->config.initial_output_delay_ms,
-                                        std::memory_order_relaxed);
-            SS_LOGI(TAG, "Using initial output delay from config: %u ms",
-                    this->config.initial_output_delay_ms);
-        }
-        return;
-    }
-
-    std::optional<uint16_t> delay;
-    if (auto blob = this->persistence->load_blob(persistence_keys::OUTPUT_DELAY)) {
-        delay = parse_output_delay_blob(blob.value());
-    }
+    const std::optional<uint16_t> delay =
+        this->persistence ? read_output_delay_blob(*this->persistence) : std::nullopt;
     if (delay.has_value()) {
         if (delay.value() <= MAX_OUTPUT_DELAY_MS) {
             this->output_delay_ms.store(delay.value(), std::memory_order_relaxed);
@@ -713,10 +814,10 @@ void PlayerRole::Impl::load_output_delay() {
             SS_LOGW(TAG, "Persisted output delay out of range (%u), ignoring", delay.value());
         }
     } else if (this->config.initial_output_delay_ms > 0) {
-        this->output_delay_ms.store(this->config.initial_output_delay_ms,
-                                    std::memory_order_relaxed);
-        SS_LOGI(TAG, "Using initial output delay from config: %u ms",
-                this->config.initial_output_delay_ms);
+        const uint16_t initial =
+            std::min(this->config.initial_output_delay_ms, MAX_OUTPUT_DELAY_MS);
+        this->output_delay_ms.store(initial, std::memory_order_relaxed);
+        SS_LOGI(TAG, "Using initial output delay from config: %u ms", initial);
     }
 }
 
@@ -729,8 +830,9 @@ uint16_t PlayerRole::Impl::get_effective_output_delay_ms() const {
 void PlayerRole::Impl::persist_output_delay() const {
     if (this->persistence) {
         uint16_t delay = this->output_delay_ms.load(std::memory_order_relaxed);
-        if (this->persistence->save_blob(persistence_keys::OUTPUT_DELAY,
-                                         reinterpret_cast<const uint8_t*>(&delay), sizeof(delay))) {
+        if (this->persistence->write_blob(
+                persistence_keys::OUTPUT_DELAY,
+                std::span(reinterpret_cast<const uint8_t*>(&delay), sizeof(delay)))) {
             SS_LOGD(TAG, "Persisted output delay: %u ms", delay);
         } else {
             SS_LOGW(TAG, "Failed to persist output delay");

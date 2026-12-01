@@ -1,6 +1,8 @@
 #include "matter_light.h"
+#include "sendspin_stars.h"
 #include <app/clusters/mode-select-server/supported-modes-manager.h>
 
+namespace sensitivity = chip::app::Clusters::BooleanStateConfiguration;
 namespace ms = chip::app::Clusters::ModeSelect;
 using Status = chip::Protocols::InteractionModel::Status;
 using Option = ms::Structs::ModeOptionStruct::Type;
@@ -12,7 +14,7 @@ class Modes final : public ms::SupportedModesManager {
 public:
   void begin(chip::EndpointId endpoint) {
     endpoint_ = endpoint;
-    const char *labels[] = {"Big Clock", "Small Clock", "Weather", "Moon", "Sendspin Stars", "Sendspin Terrain"};
+    const char *labels[] = {"Big Clock", "Small Clock", "Weather", "Moon", "Sendspin Stars", "Sendspin Circles"};
     for (unsigned i = 0; i < lamp::MODE_COUNT; ++i) {
       options_[i].mode = i;
       options_[i].label = chip::CharSpan::fromCharString(labels[i]);
@@ -30,6 +32,25 @@ public:
 };
 static Modes supportedModes;
 
+static bool addSensitivity(esp_matter::endpoint_t *endpoint) {
+  namespace model = esp_matter::cluster::boolean_state_configuration;
+  model::config_t config;
+  auto *cluster = model::create(endpoint, &config, esp_matter::CLUSTER_FLAG_SERVER);
+  if (!cluster) return false;
+  // The SDK feature helper hardcodes the current attribute's initial value
+  // to zero. Create its attributes with the factory default of four instead.
+  esp_matter_attr_val_t featureMap;
+  auto *featureAttribute = esp_matter::attribute::get(cluster, sensitivity::Attributes::FeatureMap::Id);
+  if (!featureAttribute || esp_matter::attribute::get_val(featureAttribute, &featureMap) != ESP_OK)
+    return false;
+  featureMap.val.u32 |= model::feature::sensitivity_level::get_id();
+  const auto result = esp_matter::attribute::set_val(featureAttribute, &featureMap, false);
+  if (result != ESP_OK && result != ESP_ERR_NOT_FINISHED) return false;
+  return model::attribute::create_current_sensitivity_level(cluster, SENDSPIN_DEFAULT_SENSITIVITY)
+      && model::attribute::create_supported_sensitivity_levels(cluster, SENDSPIN_SENSITIVITY_LEVELS)
+      && model::attribute::create_default_sensitivity_level(cluster, SENDSPIN_DEFAULT_SENSITIVITY);
+}
+
 bool LampLight::beginWithModes(const lamp::State &state, ModeCallback callback) {
   if (!begin(state.on, state.brightness)) return false;
   modeCallback_ = callback;
@@ -38,6 +59,7 @@ bool LampLight::beginWithModes(const lamp::State &state, ModeCallback callback) 
   snprintf(config.description, sizeof(config.description), "Display mode");
   config.current_mode = static_cast<uint8_t>(state.mode);
   if (!esp_matter::cluster::mode_select::create(endpoint, &config, esp_matter::CLUSTER_FLAG_SERVER)) return false;
+  if (!addSensitivity(endpoint)) return false;
   supportedModes.begin(getEndPointId());
   ms::setSupportedModesManager(&supportedModes);
   return true;
@@ -49,6 +71,9 @@ bool LampLight::setMode(lamp::Mode mode) {
 }
 bool LampLight::attributeChangeCB(uint16_t endpoint, uint32_t cluster, uint32_t attribute,
                                 esp_matter_attr_val_t *value) {
+  if (endpoint == getEndPointId() && cluster == sensitivity::Id &&
+      attribute == sensitivity::Attributes::CurrentSensitivityLevel::Id)
+    return sendspinSetSensitivity(value->val.u8);
   if (endpoint == getEndPointId() && cluster == ms::Id && attribute == ms::Attributes::CurrentMode::Id) {
     if (value->val.u8 >= lamp::MODE_COUNT) return false;
     if (modeCallback_) modeCallback_(static_cast<lamp::Mode>(value->val.u8));

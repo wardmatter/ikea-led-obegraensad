@@ -3,7 +3,7 @@
 #include <cmath>
 
 namespace lamp {
-enum class Mode : uint8_t { BigClock, SmallClock, Weather, Moon, SendspinStars, SendspinTerrain };
+enum class Mode : uint8_t { BigClock, SmallClock, Weather, Moon, SendspinStars, SendspinCircles };
 constexpr unsigned MODE_COUNT = 6;
 struct State {
   Mode mode = Mode::BigClock;
@@ -11,7 +11,7 @@ struct State {
   uint8_t brightness = 64;
   void next() {
     if (!on) { on = true; mode = Mode::BigClock; }
-    else if (mode == Mode::SendspinTerrain) on = false;
+    else if (mode == Mode::SendspinCircles) on = false;
     else mode = static_cast<Mode>(static_cast<unsigned>(mode) + 1);
   }
 };
