@@ -5,6 +5,9 @@
 namespace lamp {
 enum class Mode : uint8_t { BigClock, SmallClock, Weather, Moon, SendspinStars, SendspinCircles };
 constexpr unsigned MODE_COUNT = 6;
+constexpr Mode playbackMode(uint8_t choice) {
+  return choice == 1 ? Mode::SendspinCircles : Mode::SendspinStars;
+}
 struct State {
   Mode mode = Mode::BigClock;
   bool on = true;

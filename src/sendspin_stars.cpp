@@ -15,6 +15,7 @@
 #include <esp_idf_version.h>
 #include <esp_wifi.h>
 #include <mdns.h>
+#include "config.h"
 #include "core.h"
 #include "starfield.h"
 #include "weather.h"
@@ -181,9 +182,9 @@ void worker(void *) {
       } else {
         busy.store(true); failed.store(false);
         SendspinClientConfig config;
-        config.name = "OBEGRANSAD Stars";
-        config.product_name = "XIAO ESP32C6 16x16 visualizer";
-        config.manufacturer = "DIY";
+        config.name = LAMP_PRODUCT_NAME;
+        config.product_name = LAMP_PRODUCT_NAME;
+        config.manufacturer = LAMP_VENDOR_NAME;
         config.software_version = "1.2.0";
         config.server_port = 8928;
         config.server_max_connections = 1;
@@ -210,8 +211,8 @@ void worker(void *) {
           Serial.println("Sendspin startup failed; existing Matter state retained");
           client.reset(); busy.store(false); failed.store(true);
         } else {
-          mdns_txt_item_t text[] = {{"path", "/sendspin"}, {"name", "OBEGRANSAD Stars"}};
-          advertised = mdns_service_add("OBEGRANSAD Stars", "_sendspin", "_tcp", 8928, text, 2) == ESP_OK;
+          mdns_txt_item_t text[] = {{"path", "/sendspin"}, {"name", LAMP_PRODUCT_NAME}};
+          advertised = mdns_service_add(LAMP_PRODUCT_NAME, "_sendspin", "_tcp", 8928, text, 2) == ESP_OK;
           Serial.printf("Native Sendspin listening on 8928; discovery=%u free_heap=%u largest_block=%u\n",
                         advertised, ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         }

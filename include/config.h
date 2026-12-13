@@ -1,6 +1,9 @@
 #pragma once
 #include <cstdint>
 
+inline constexpr char LAMP_VENDOR_NAME[] = "IKEA";
+inline constexpr char LAMP_PRODUCT_NAME[] = "OBEGRANSAD Smart Display";
+
 // Use the board-specific header labels in the README.
 #if defined(CONFIG_IDF_TARGET_ESP32C5)
 constexpr int PIN_ENABLE = 1;  // D0, active-low output enable

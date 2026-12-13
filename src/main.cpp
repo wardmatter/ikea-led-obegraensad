@@ -25,6 +25,8 @@
 
 using namespace lamp;
 static LampLight light;
+static SendspinDefault visualizer;
+static uint8_t currentVisualizer;
 static Preferences prefs;
 static State state;
 static uint16_t switchEndpoint;
@@ -140,6 +142,12 @@ static void readInitialPairing(intptr_t) {
                             BooleanStateConfiguration::Attributes::CurrentSensitivityLevel::Id, &value)) {
     if (sendspinSetSensitivity(value.val.u8))
       Serial.printf("Sendspin Matter sensitivity: %u\n", value.val.u8);
+  }
+  if (visualizer.getAttributeVal(ModeSelect::Id, ModeSelect::Attributes::CurrentMode::Id, &value)) {
+    visualizer.attributeChangeCB(visualizer.getEndPointId(), ModeSelect::Id,
+                                 ModeSelect::Attributes::CurrentMode::Id, &value);
+    Serial.printf("Sendspin default endpoint %u: %s\n", visualizer.getEndPointId(),
+                  visualizer.choice() ? "Circles" : "Stars");
   }
   LightChange initial{light.getOnOff(), light.getBrightness()};
   if (light.getAttributeVal(OnOff::Id, OnOff::Attributes::OnOff::Id, &value)) {
@@ -260,7 +268,13 @@ void setup() {
     if (event == MATTER_COMMISSIONING_WINDOW_CLOSED) pairing.store(false);
     if (event == MATTER_COMMISSIONING_COMPLETE) pairing.store(false);
   });
-  if (!Matter.selectNetwork(MATTER_NETWORK_WIFI) || !light.beginWithModes(state, [](Mode mode) { xQueueOverwrite(modeChanges, &mode); }) || !configureRoot() || !beginSwitch()) {
+  currentVisualizer = prefs.getUChar("viz", 0);
+  if (!Matter.setVendorName(LAMP_VENDOR_NAME) || !Matter.setProductName(LAMP_PRODUCT_NAME)) {
+    Serial.println("Could not set Matter vendor or product name");
+  }
+  if (!Matter.selectNetwork(MATTER_NETWORK_WIFI) ||
+      !light.beginWithModes(state, [](Mode mode) { xQueueOverwrite(modeChanges, &mode); }) ||
+      !configureRoot() || !beginSwitch() || !visualizer.begin(currentVisualizer)) {
     Serial.println("Fatal: Matter endpoint creation failed");
     while (true) delay(1000);
   }
@@ -308,13 +322,18 @@ void loop() {
     state.mode = selected;
     markDirty();
   }
+  const uint8_t viz = visualizer.choice();
+  if (viz != currentVisualizer) {
+    currentVisualizer = viz;
+    if (!prefs.putUChar("viz", viz)) Serial.println("Could not save Sendspin default");
+  }
   const bool playing = sendspinStarsPlaying();
   static bool wasPlaying = false;
   // Switch once per playback session so a manual choice stays usable mid-song.
   if (!pairing.load() && playing && !wasPlaying) {
     State next = state;
     next.on = true;
-    next.mode = Mode::SendspinStars;
+    next.mode = playbackMode(viz);
     applyLocalState(next);
   }
   const bool playbackStopped = wasPlaying && !playing;

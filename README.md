@@ -16,19 +16,23 @@ This is a DIY demo with development Matter credentials. Controller support for M
 
 ## 1. Connect the XIAO to the lamp
 
-Disconnect power and detach the original controller before connecting the XIAO to the panel. Keep the original 5 V supply for the lamp and share ground with the XIAO. The XIAO’s GPIO pins use 3.3 V logic. Keep the panel’s 5 V supply wire separate from the GPIO pins. See the [original lamp modification guide](https://github.com/ph1p/ikea-led-obegraensad#the-panels) and official [C6 pin map](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/#pin-map) and [C5 pin map](https://wiki.seeedstudio.com/xiao_esp32c5_getting_started/#pin-map).
+Disconnect power and detach the original controller before connecting the XIAO to the panel. Keep the original 5 V supply for the lamp and share ground with the XIAO. The XIAO’s GPIO pins use 3.3 V logic. Keep the panel’s 5 V supply wire separate from the GPIO pins. See the [original lamp modification guide](https://ph1p.github.io/ikea-led-obegraensad/getting-started/hardware/) for panel photos.
 
 Moving from a C6 to a C5? **Move only the panel latch from D3 to D4.** Leave the other wires on the same labeled headers. The C5 firmware drives the latch on D4 to avoid using D3, which is a boot-strapping pin on that board.
 
-| Lamp or button connection | XIAO ESP32-C6 | XIAO ESP32-C5 |
+| Lamp or button connection | [XIAO ESP32-C6 pin map](https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/#pin-map) | [XIAO ESP32-C5 pin map](https://wiki.seeedstudio.com/xiao_esp32c5_getting_started/#pin-map) |
 | --- | --- | --- |
 | Panel data input (DI / IN) | D10 / GPIO18 | D10 / GPIO10 |
 | Panel clock (CLK) | D8 / GPIO19 | D8 / GPIO8 |
 | Panel latch (CLA) | D3 / GPIO21 | D4 / GPIO23 |
 | Panel output enable (EN) | D0 / GPIO0 | D0 / GPIO1 |
 | Panel ground | GND | GND |
-| Button, one terminal | D1 / GPIO1 | D1 / GPIO0 |
-| Button, other terminal | GND | GND |
+| Original button, upper terminal | D1 / GPIO1 | D1 / GPIO0 |
+| Original button, lower terminal | Already grounded | Already grounded |
+
+**Original button:** Stand the lamp upright in its normal display position. Connect the **upper button terminal to D1** with one wire. The lower terminal already connects to panel ground through the [original PCB traces](https://github.com/ph1p/ikea-led-obegraensad/issues/79). Keep the panel GND connected to XIAO GND. If you use a separate two-pin switch, wire it between D1 and GND.
+
+To check the orientation, disconnect power and release the button. The D1 terminal should be open to panel GND until you press the button. Wiring D1 to the grounded terminal makes the firmware detect a continuous press and can reset Matter after 10 seconds.
 
 The panel’s **EN** goes to **D0**. The XIAO’s own **EN/reset** pin has a different purpose. Use the external button on D1 for mode changes and leave the board’s **BOOT** button available for USB flashing.
 
@@ -62,11 +66,11 @@ The browser panel is for your local network. Keep it off the public internet. Th
 
 ## 4. Play music with Sendspin
 
-1. In Music Assistant, find **OBEGRANSAD Stars** in the player settings and start setup.
+1. In Music Assistant, find **OBEGRANSAD Smart Display** in the player settings and start setup.
 2. Enter the separate six-digit Sendspin code shown on the lamp, in the form `123-456`.
-3. Start music on your speaker. Open its **Group members** and add **OBEGRANSAD Stars** under **Screens**.
+3. Start music on your speaker. Open its **Group members** and add **OBEGRANSAD Smart Display** under **Screens**.
 
-New playback wakes the lamp in **Sendspin Stars**. Switch to **Sendspin Circles** for expanding ripples. Sendspin stays available when you change display modes. If you open a Matter sharing window to add a second controller, Sendspin temporarily goes offline and returns when that window closes. Opening the window keeps the saved Sendspin pairing. After 10 minutes without visualizer data, either visualizer returns to Small Clock.
+Use the separate Matter Mode Select **Sendspin visualizer** to choose **Stars** (default) or **Circles**. The lamp saves this choice across restarts and wakes in that mode when a new playback session starts. To switch visuals during playback, use **Display mode**. This leaves the saved default unchanged. Sendspin stays available when you change display modes. If you open a Matter sharing window to add a second controller, Sendspin temporarily goes offline and returns when that window closes. Opening the window keeps the saved Sendspin pairing. After 10 minutes without visualizer data, either visualizer returns to Small Clock.
 
 If your controller exposes **Boolean State Configuration**, change **Current Sensitivity Level** to tune the visuals while music plays. The range is **0–9**, with **4** as the default and **9** the most sensitive. If the controls aren’t shown in your app, a Matter client with cluster access can write `CurrentSensitivityLevel` on the display endpoint (cluster `0x0080`).
 

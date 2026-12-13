@@ -10,23 +10,35 @@ using Option = ms::Structs::ModeOptionStruct::Type;
 // No factory-partition dependency: labels and supported values live in flash.
 class Modes final : public ms::SupportedModesManager {
   Option options_[lamp::MODE_COUNT];
-  chip::EndpointId endpoint_ = 0;
+  Option viz_[2];
+  chip::EndpointId endpoint_ = chip::kInvalidEndpointId, vizEndpoint_ = chip::kInvalidEndpointId;
+  template<size_t N>
+  static void fill(Option (&options)[N], const char *const (&labels)[N]) {
+    for (unsigned i = 0; i < N; ++i) {
+      options[i].mode = i;
+      options[i].label = chip::CharSpan::fromCharString(labels[i]);
+    }
+  }
 public:
   void begin(chip::EndpointId endpoint) {
     endpoint_ = endpoint;
     const char *labels[] = {"Big Clock", "Small Clock", "Weather", "Moon", "Sendspin Stars", "Sendspin Circles"};
-    for (unsigned i = 0; i < lamp::MODE_COUNT; ++i) {
-      options_[i].mode = i;
-      options_[i].label = chip::CharSpan::fromCharString(labels[i]);
-    }
+    fill(options_, labels);
+  }
+  void beginViz(chip::EndpointId endpoint) {
+    vizEndpoint_ = endpoint;
+    const char *labels[] = {"Stars", "Circles"};
+    fill(viz_, labels);
   }
   ModeOptionsProvider getModeOptionsProvider(chip::EndpointId endpoint) const override {
-    if (endpoint != endpoint_) return {};
-    return {options_, options_ + lamp::MODE_COUNT};
+    if (endpoint == endpoint_) return {options_, options_ + lamp::MODE_COUNT};
+    if (endpoint == vizEndpoint_) return {viz_, viz_ + 2};
+    return {};
   }
   Status getModeOptionByMode(chip::EndpointId endpoint, uint8_t mode, const Option **option) const override {
-    if (endpoint != endpoint_ || mode >= lamp::MODE_COUNT) return Status::InvalidValue;
-    *option = &options_[mode];
+    const auto options = getModeOptionsProvider(endpoint);
+    if (!options.begin() || mode >= options.end() - options.begin()) return Status::InvalidValue;
+    *option = options.begin() + mode;
     return Status::Success;
   }
 };
@@ -80,4 +92,27 @@ bool LampLight::attributeChangeCB(uint16_t endpoint, uint32_t cluster, uint32_t 
     return true;
   }
   return MatterDimmableLight::attributeChangeCB(endpoint, cluster, attribute, value);
+}
+
+bool SendspinDefault::begin(uint8_t initial) {
+  esp_matter::endpoint::mode_select::config_t config;
+  auto &mode = config.mode_select;
+  snprintf(mode.description, sizeof(mode.description), "Sendspin visualizer");
+  mode.current_mode = initial < 2 ? initial : 0;
+  choice_.store(mode.current_mode);
+  auto *endpoint = esp_matter::endpoint::mode_select::create(esp_matter::node::get(), &config, 0, this);
+  if (!endpoint) return false;
+  setEndPointId(esp_matter::endpoint::get_id(endpoint));
+  supportedModes.beginViz(getEndPointId());
+  return true;
+}
+
+bool SendspinDefault::attributeChangeCB(uint16_t endpoint, uint32_t cluster, uint32_t attribute,
+                                        esp_matter_attr_val_t *value) {
+  if (endpoint != getEndPointId()) return false;
+  if (cluster == ms::Id && attribute == ms::Attributes::CurrentMode::Id) {
+    if (value->val.u8 >= 2) return false;
+    choice_.store(value->val.u8);
+  }
+  return true;
 }

@@ -21,6 +21,9 @@ static void originalFrame(const char *name, const Frame &frame) {
   assert(std::memcmp(expected, frame.pixels, 256) == 0);
 }
 int main(int argc, char **) {
+  static_assert(playbackMode(0) == Mode::SendspinStars);
+  static_assert(playbackMode(1) == Mode::SendspinCircles);
+  static_assert(playbackMode(255) == Mode::SendspinStars);
   State state;
   for (unsigned i = 1; i < MODE_COUNT; ++i) { state.next(); assert(state.on && unsigned(state.mode) == i); }
   state.next(); assert(!state.on);
