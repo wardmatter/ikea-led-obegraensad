@@ -28,7 +28,6 @@ Moving from a C6 to a C5? **Move only the panel latch from D3 to D4.** Leave the
 | Panel output enable (EN) | D0 / GPIO0 | D0 / GPIO1 |
 | Panel ground | GND | GND |
 | Original button, upper terminal | D1 / GPIO1 | D1 / GPIO0 |
-| Original button, lower terminal | Already grounded | Already grounded |
 
 **Original button:** Stand the lamp upright in its normal display position. Connect the **upper button terminal to D1** with one wire. The lower terminal already connects to panel ground through the [original PCB traces](https://github.com/ph1p/ikea-led-obegraensad/issues/79). Keep the panel GND connected to XIAO GND. If you use a separate two-pin switch, wire it between D1 and GND.
 
