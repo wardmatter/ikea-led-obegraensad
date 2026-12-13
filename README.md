@@ -92,7 +92,7 @@ pio run -e esp32-c6
 pio run -e esp32-c6 -t upload
 ```
 
-Run `tools/test.sh` for the native tests. GitHub Actions builds on pushes, fetches the current Sendspin C++ `main`, applies the XIAO patches and records the upstream revision in the firmware artifact. Local builds use the vendored snapshot. Run `python3 tools/refresh_sendspin.py` to refresh it locally.
+Run `tools/test.sh` for the native tests. GitHub Actions and local builds use the same patched Sendspin snapshot. Each firmware artifact includes [the upstream revision and patch details](lib/Sendspin/UPSTREAM.md). To update the dependency, check the compatibility patch against upstream `main`, run `python3 tools/refresh_sendspin.py` locally and test both targets before committing the refreshed snapshot.
 
 ## Credits and thanks
 

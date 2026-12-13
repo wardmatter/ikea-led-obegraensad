@@ -19,7 +19,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install platformio==6.2.0 pyyaml
-      - run: python tools/refresh_sendspin.py
+      - name: Show vendored Sendspin revision
+        run: cat lib/Sendspin/UPSTREAM.md
       - run: tools/test.sh
       - run: pio run -e esp32-c6
       - run: python tools/package_web_flash.py .pio/build/esp32-c6 dist
