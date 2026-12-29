@@ -6,6 +6,7 @@
 #include <app/clusters/time-synchronization-server/DefaultTimeSyncDelegate.h>
 #include <app/clusters/time-synchronization-server/time-synchronization-cluster.h>
 #include <esp_sntp.h>
+#include <esp_wifi.h>
 #include <esp_heap_caps.h>
 #if CONFIG_IDF_TARGET_ESP32C5
 #include <mbedtls/platform.h>
@@ -222,6 +223,29 @@ static void *c5TlsCalloc(size_t count, size_t size) {
 }
 #endif
 
+// Matter preserves an existing AP when it enables the station. Select STA
+// before the first radio start, including on OTA boots with saved APSTA mode.
+static esp_err_t prepareStationWiFi() {
+  wifi_mode_t mode;
+  esp_err_t err = esp_wifi_get_mode(&mode);
+  if (err == ESP_ERR_WIFI_NOT_INIT) {
+    // The first initializer owns the buffers. Match Arduino Matter 3.3.12.
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    cfg.static_rx_buf_num = 4;
+    cfg.dynamic_rx_buf_num = 8;
+    cfg.tx_buf_type = 1;
+    cfg.static_tx_buf_num = 0;
+    cfg.dynamic_tx_buf_num = 8;
+    if (cfg.cache_tx_buf_num < 4) cfg.cache_tx_buf_num = 4;
+    cfg.rx_ba_win = 6;
+    err = esp_wifi_init(&cfg);
+    if (err != ESP_OK) return err;
+    err = esp_wifi_get_mode(&mode);
+  }
+  if (err != ESP_OK || mode == WIFI_MODE_STA) return err;
+  return esp_wifi_set_mode(WIFI_MODE_STA);
+}
+
 void setup() {
   Serial.begin(115200);
   const uint32_t serialWait = millis();
@@ -280,6 +304,11 @@ void setup() {
   }
   Serial.println("Matter root configured: Wi-Fi, TimeSync, no Thread diagnostics");
   // BLE commissioning supplies Wi-Fi credentials, without an AP or web console.
+  const esp_err_t wifiError = prepareStationWiFi();
+  if (wifiError != ESP_OK) {
+    Serial.printf("Fatal: station-only Wi-Fi setup failed: %s\n", esp_err_to_name(wifiError));
+    while (true) delay(1000);
+  }
   Matter.begin();
   firmwareUpdateBegin();
   if (chip::DeviceLayer::PlatformMgr().ScheduleWork(readInitialPairing, 0) != CHIP_NO_ERROR)
@@ -297,6 +326,12 @@ void loop() {
   static uint32_t lastStatus = 0;
   if (Serial && uint32_t(now - lastStatus) >= 30000) {
     lastStatus = now;
+    wifi_mode_t wifiMode;
+    if (esp_wifi_get_mode(&wifiMode) == ESP_OK) {
+      wifi_ap_record_t station{};
+      Serial.printf("Wi-Fi: mode=%u station_connected=%u\n", unsigned(wifiMode),
+                    unsigned(esp_wifi_sta_get_ap_info(&station) == ESP_OK));
+    }
     const auto refresh = displayTiming();
     Serial.printf("Display: frames=%u busy_skips=%u max_gap_us=%u static_holds=%u\n",
                   refresh.frames, refresh.busySkips, refresh.maxGapUs, refresh.staticHolds);
